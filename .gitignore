@@ -1,0 +1,31 @@
+# 构建产物
+/bin/
+/dist/
+/server
+*.out
+coverage.out
+
+# 本地数据
+/data/
+/configs/config.yaml
+/docker-compose.yml
+/AGENTS.md
+/CLAUDE.md
+*.db
+*.db-shm
+*.db-wal
+
+# 本地工具与编辑器
+/.claude/
+/.agents/
+/skills-lock.json
+.idea/
+.vscode/
+
+# 系统与备份文件
+.DS_Store
+*.bak
+*.log
+
+# docs文档
+/docs/

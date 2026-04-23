@@ -1,0 +1,72 @@
+# socks5-gateway
+
+面向 Linux 部署的 SOCKS5 代理服务，提供用户管理、在线会话、流量统计，以及基于 Token 的管理 API / Web UI。项目默认使用 Docker 完成构建、测试和部署，数据库使用 SQLite。
+
+## 快速部署
+
+1. 构建镜像。
+
+```bash
+docker build -t socks5-gateway:latest .
+```
+
+2. 直接用环境变量启动服务。
+
+```bash
+docker run -d \
+  --name socks5-gateway \
+  --network host \
+  -e SOCKS5PROXY_PROXY_LISTEN=0.0.0.0:1080 \
+  -e SOCKS5PROXY_ADMIN_LISTEN=0.0.0.0:8080 \
+  -e SOCKS5PROXY_ADMIN_TOKEN=replace-with-a-secure-token \
+  socks5-gateway:latest
+```
+
+host 网络模式下不使用端口映射，实际监听地址由环境变量覆盖或镜像内默认配置决定。
+
+3. 如需数据持久化，再额外挂载数据库目录。
+
+```bash
+docker run -d \
+  --name socks5-gateway \
+  --network host \
+  -e SOCKS5PROXY_ADMIN_TOKEN=replace-with-a-secure-token \
+  -v "$(pwd)/data:/app/data" \
+  socks5-gateway:latest
+```
+
+容器内数据库默认使用 `/app/data/socks5proxy.db`，挂载 `/app/data` 后会自动在该目录创建并初始化 SQLite 文件。日志当前默认输出到容器标准输出，直接使用 `docker logs` 查看；如果后续增加文件日志能力，再补充日志目录挂载。
+
+## 使用说明
+
+- SOCKS5 代理监听地址：以 `SOCKS5PROXY_PROXY_LISTEN` 或 `proxy.listen` 为准
+- 管理页面入口：以 `SOCKS5PROXY_ADMIN_LISTEN` 或 `admin.listen` 为准
+- 健康检查：`http://127.0.0.1:<admin.listen 对应端口>/healthz`
+- 管理 API 前缀：`/api/v1`
+- 管理 API 认证头：`Authorization: Bearer <admin.token>` 或 `Authorization: Bearer <SOCKS5PROXY_ADMIN_TOKEN>`
+
+服务启动时会自动执行 `migrations/` 下的数据库迁移。
+
+## 开发常用命令
+
+```bash
+# 构建生产镜像
+make build
+
+# 运行测试
+make test
+
+# 启动开发环境
+make dev
+
+# 进入构建容器
+make shell
+```
+
+## 文档导航
+
+- `docs/ARCHITECTURE.md`：项目范围、模块结构、核心数据表
+- `docs/DEPLOYMENT.md`：Docker / Linux 部署与发布流程
+- `docs/DEVELOPMENT.md`：开发约定与常用工作流
+- `docs/CONFIGURATION.md`：配置项说明
+- `docs/API.md`：管理 API 概览

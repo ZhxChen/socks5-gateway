@@ -1,0 +1,24 @@
+app:
+  name: socks5-gateway
+  env: dev
+
+proxy:
+  listen: "0.0.0.0:1080"
+
+admin:
+  listen: "0.0.0.0:8080"
+  token: "change-me"
+
+database:
+  driver: "sqlite"
+  dsn: "./data/socks5proxy.db"
+
+traffic:
+  persist_enabled: true
+  flush_interval_seconds: 300
+
+audit:
+  persist_enabled: true
+
+log:
+  level: "info"

@@ -1,0 +1,32 @@
+version: '3.8'
+
+services:
+  # 开发构建环境 - 快速编译和调试
+  dev-builder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    volumes:
+      - .:/src
+      - go-cache:/go/pkg/mod
+    working_dir: /src
+    # 预设命令，可覆盖
+    command: ["sh", "-c", "go build ./cmd/server && echo '编译成功!'"]
+    environment:
+      - CGO_ENABLED=1
+
+  # 生产构建环境 - 生成优化后的二进制
+  production-builder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production-builder
+    volumes:
+      - .:/src
+      - go-cache:/go/pkg/mod
+    command: ["sh", "-c", "go build -ldflags='-w -s' -o bin/socks5proxy ./cmd/server"]
+
+volumes:
+  go-cache:
+    driver: local

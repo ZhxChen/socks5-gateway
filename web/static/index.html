@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="SOCKS5 Gateway 管理后台 — 轻快、明亮的用户管理、会话监控与流量统计">
+    <title>SOCKS5 Gateway 管理后台</title>
+    <link rel="icon" href="/assets/icon.png" type="image/png">
+    <link rel="stylesheet" href="/css/fonts.css">
+    <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+    <!-- 登录页 -->
+    <div id="login-page" class="login-page hidden">
+        <div class="scanlines"></div>
+        <div class="login-card">
+            <div class="login-glow"></div>
+            <div class="login-logo">
+                <img src="/assets/icon.png" alt="SOCKS5 Gateway" width="64" height="64">
+            </div>
+            <h1 class="login-title">SOCKS5 Gateway</h1>
+            <p class="login-subtitle">管理后台</p>
+            <form id="login-form">
+                <div class="form-group">
+                    <label for="login-token">管理 TOKEN</label>
+                    <input type="password" id="login-token" placeholder="输入管理 Token" autocomplete="off" required>
+                </div>
+                <div id="login-error" class="form-error hidden"></div>
+                <button type="submit" class="btn btn-primary btn-block" id="login-btn">
+                    <span class="btn-text">进入后台</span>
+                    <span class="btn-loading hidden">
+                        <span class="pulse-dot"></span>
+                        <span class="pulse-dot"></span>
+                        <span class="pulse-dot"></span>
+                    </span>
+                </button>
+            </form>
+            <div class="login-footer">
+                <span class="status-indicator online"></span>
+                <span class="status-text">系统运行中</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- 主界面 -->
+    <div id="app" class="app-layout hidden">
+        <!-- 移动端遮罩 -->
+        <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+        <!-- 移动端菜单按钮 -->
+        <button class="mobile-menu-btn" id="mobile-menu-btn" aria-label="打开菜单">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="3" y1="6" x2="21" y2="6"></line>
+                <line x1="3" y1="12" x2="21" y2="12"></line>
+                <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+        </button>
+
+        <!-- 侧边栏 -->
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <img src="/assets/icon.png" alt="SOCKS5 Gateway" width="32" height="32">
+                <div class="sidebar-brand">
+                    <span class="sidebar-title">SOCKS5 Gateway</span>
+                </div>
+            </div>
+            <nav class="sidebar-nav" id="sidebar-nav">
+                <a href="#/dashboard" class="nav-item" data-page="dashboard">
+                    <svg class="nav-icon" viewBox="0 0 20 20" fill="currentColor"><path d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zm0 6a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1v-6zm10 0a1 1 0 011-1h2a1 1 0 011 1v6a1 1 0 01-1 1h-2a1 1 0 01-1-1v-6z"/></svg>
+                    <span>仪表盘</span>
+                </a>
+                <a href="#/users" class="nav-item" data-page="users">
+                    <svg class="nav-icon" viewBox="0 0 20 20" fill="currentColor"><path d="M9 6a3 3 0 11-6 0 3 3 0 016 0zm8 0a3 3 0 11-6 0 3 3 0 016 0zm-4.07 11c.046-.327.07-.66.07-1a6.97 6.97 0 00-1.5-4.33A5 5 0 0119 16v1h-6.07zM6 11a5 5 0 015 5v1H1v-1a5 5 0 015-5z"/></svg>
+                    <span>用户管理</span>
+                </a>
+                <a href="#/sessions" class="nav-item" data-page="sessions">
+                    <svg class="nav-icon" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M12.586 4.586a2 2 0 112.828 2.828l-3 3a2 2 0 01-2.828 0 1 1 0 00-1.414 1.414 4 4 0 005.656 0l3-3a4 4 0 00-5.656-5.656l-1.5 1.5a1 1 0 101.414 1.414l1.5-1.5zm-5 5a2 2 0 012.828 0 1 1 0 101.414-1.414 4 4 0 00-5.656 0l-3 3a4 4 0 105.656 5.656l1.5-1.5a1 1 0 10-1.414-1.414l-1.5 1.5a2 2 0 11-2.828-2.828l3-3a4 4 0 105.656-5.656l1.5-1.5a1 1 0 10-1.414-1.414l-1.5 1.5a2 2 0 11-2.828-2.828l3-3z" clip-rule="evenodd"/></svg>
+                    <span>会话监控</span>
+                </a>
+                <a href="#/traffic" class="nav-item" data-page="traffic">
+                    <svg class="nav-icon" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M3 3a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3 4a1 1 0 012 0v6a1 1 0 11-2 0V7zm4-2a1 1 0 112 0v8a1 1 0 11-2 0V5zm4 4a1 1 0 112 0v4a1 1 0 11-2 0V9z" clip-rule="evenodd"/></svg>
+                    <span>流量统计</span>
+                </a>
+                <a href="#/audit" class="nav-item" data-page="audit">
+                    <svg class="nav-icon" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z" clip-rule="evenodd"/></svg>
+                    <span>审计日志</span>
+                </a>
+            </nav>
+            <div class="sidebar-footer">
+                <button class="btn btn-ghost btn-sm" id="logout-btn">
+                    <svg class="nav-icon" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M3 3a1 1 0 00-1 1v12a1 1 0 001 1h12a1 1 0 001-1V4a1 1 0 00-1-1H3zm7 4.5a.5.5 0 01.5.5v2.793l.854-.853a.5.5 0 01.707.707l-1.708 1.707a.5.5 0 01-.707 0L8.94 10.647a.5.5 0 01.707-.707l.854.853V8a.5.5 0 01.5-.5z" clip-rule="evenodd"/></svg>
+                    <span>退出登录</span>
+                </button>
+            </div>
+        </aside>
+
+        <!-- 主内容区 -->
+        <main class="main-content">
+            <div class="page-container" id="page-container">
+                <!-- 由 JS 动态渲染 -->
+            </div>
+        </main>
+    </div>
+
+    <!-- Toast 通知容器 -->
+    <div id="toast-container" class="toast-container"></div>
+
+    <!-- Modal 遮罩 -->
+    <div id="modal-overlay" class="modal-overlay hidden">
+        <div class="modal" id="modal-content"></div>
+    </div>
+
+    <!-- JS 加载 -->
+    <script type="module" src="/js/app.js"></script>
+</body>
+</html>
