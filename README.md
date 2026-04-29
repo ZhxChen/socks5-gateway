@@ -27,6 +27,9 @@ host 网络模式下不使用端口映射，实际监听地址由环境变量覆
 3. 如需数据持久化，再额外挂载数据库目录。
 
 ```bash
+mkdir -p ./data
+sudo chown -R 1000:1000 ./data
+
 docker run -d \
   --name socks5-gateway \
   --network host \
@@ -35,7 +38,7 @@ docker run -d \
   socks5-gateway:latest
 ```
 
-容器内数据库默认使用 `/app/data/socks5proxy.db`，挂载 `/app/data` 后会自动在该目录创建并初始化 SQLite 文件。日志当前默认输出到容器标准输出，直接使用 `docker logs` 查看；如果后续增加文件日志能力，再补充日志目录挂载。
+容器内数据库默认使用 `/app/data/socks5proxy.db`，挂载 `/app/data` 后会自动在该目录创建并初始化 SQLite 文件。镜像默认以 UID 1000 的非 root 用户运行；如果宿主机 `./data` 目录没有对 UID 1000 开放写权限，SQLite 会报 `unable to open database file`，这时先执行 `sudo chown -R 1000:1000 ./data`。日志当前默认输出到容器标准输出，直接使用 `docker logs` 查看；如果后续增加文件日志能力，再补充日志目录挂载。
 
 ## 使用说明
 
