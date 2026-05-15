@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"strings"
 
 	"socks5proxy/internal/audit"
 	"socks5proxy/internal/store"
@@ -143,11 +145,18 @@ func (s *AuthService) GetUserByUsername(ctx context.Context, username string) (*
 
 // extractIP 从 addr（host:port 或纯 IP）中提取 IP 部分
 func extractIP(addr string) string {
-	// 复用 session 包中的逻辑（此处内联避免循环依赖）
-	for i := len(addr) - 1; i >= 0; i-- {
-		if addr[i] == ':' {
-			return addr[:i]
-		}
+	if addr == "" {
+		return ""
 	}
+
+	host, _, err := net.SplitHostPort(addr)
+	if err == nil {
+		return host
+	}
+
+	if ip := net.ParseIP(strings.Trim(addr, "[]")); ip != nil {
+		return ip.String()
+	}
+
 	return addr
 }

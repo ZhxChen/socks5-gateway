@@ -43,6 +43,10 @@ func NewFromFile(path string) (*App, error) {
 func New(cfg config.Config) (*App, error) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
+	if err := adminapi.ValidateToken(cfg.Admin.Token); err != nil {
+		return nil, err
+	}
+
 	// 初始化数据库
 	db, err := store.Open(cfg.Database.DSN)
 	if err != nil {

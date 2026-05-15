@@ -2,7 +2,6 @@ package adminapi
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -32,7 +31,7 @@ func (h *BatchHandler) handleBatchEnable(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req BatchUserIDsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
@@ -61,7 +60,7 @@ func (h *BatchHandler) handleBatchDisable(w http.ResponseWriter, r *http.Request
 	}
 
 	var req BatchUserIDsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
@@ -90,7 +89,7 @@ func (h *BatchHandler) handleBatchDelete(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req BatchUserIDsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}
@@ -119,7 +118,7 @@ func (h *BatchHandler) handleBatchImport(w http.ResponseWriter, r *http.Request)
 	}
 
 	var req ImportUsersRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid request body")
 		return
 	}

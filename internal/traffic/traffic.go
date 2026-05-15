@@ -203,8 +203,13 @@ func (tm *TrafficManager) GetSnapshot() *TrafficSnapshot {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 
+	return tm.buildSnapshotLocked(time.Now())
+}
+
+func (tm *TrafficManager) buildSnapshotLocked(now time.Time) *TrafficSnapshot {
+
 	snapshot := &TrafficSnapshot{
-		Timestamp: time.Now(),
+		Timestamp: now,
 		Users:     make(map[int64]UserTrafficInfo),
 		Total: TrafficCounter{
 			InboundBytes:  0,
@@ -264,7 +269,7 @@ func (tm *TrafficManager) persistStats() {
 
 	// 如果没有仓库，只打印日志
 	if tm.repo == nil {
-		snapshot := tm.GetSnapshot()
+		snapshot := tm.buildSnapshotLocked(time.Now())
 		if len(snapshot.Users) > 0 {
 			tm.logger.Info("traffic stats snapshot",
 				"users", len(snapshot.Users),

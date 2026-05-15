@@ -1,7 +1,6 @@
 package adminapi
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -69,7 +68,7 @@ func (h *SessionHandler) handleKickUser(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		UserID int64 `json:"user_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UserID == 0 {
+	if err := decodeJSONBody(w, r, &req); err != nil || req.UserID == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "user_id is required")
 		return
 	}

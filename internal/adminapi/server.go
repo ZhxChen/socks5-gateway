@@ -106,6 +106,9 @@ func (s *Server) Start() error {
 	if s.server == nil {
 		return errors.New("server not initialized")
 	}
+	if err := ValidateToken(s.token); err != nil {
+		return err
+	}
 	s.logger.Info("starting admin api server", "addr", s.listenAddr)
 	if err := s.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return err

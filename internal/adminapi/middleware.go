@@ -1,21 +1,32 @@
 package adminapi
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 )
 
+var ErrAdminTokenRequired = errors.New("admin token is required")
+
+func ValidateToken(token string) error {
+	if strings.TrimSpace(token) == "" {
+		return ErrAdminTokenRequired
+	}
+	return nil
+}
+
 func authMiddleware(token string, next http.Handler) http.Handler {
-	// If token is empty in dev mode, allow all requests to reduce setup friction.
-	if token == "" {
-		return next
+	token = strings.TrimSpace(token)
+	if err := ValidateToken(token); err != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
+		})
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		value := strings.TrimSpace(r.Header.Get("Authorization"))
 		if value != "Bearer "+token {
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":{"code":"unauthorized","message":"unauthorized"}}`))
+			writeError(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r)

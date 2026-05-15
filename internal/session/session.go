@@ -234,17 +234,27 @@ func (sm *SessionManager) ForceKickUser(userID int64) int {
 	return count
 }
 
-// removeAndPersist 从内存中移除会话并异步写入数据库
+// removeAndPersist 从内存中移除会话并写入近期历史
 func (sm *SessionManager) removeAndPersist(sessionID string) {
+	now := time.Now()
 	sm.mu.Lock()
-	sess, ok := sm.sessions[sessionID]
-	if !ok {
-		sm.mu.Unlock()
+	sessionCopy := sm.removeSessionLocked(sessionID, now)
+	sm.mu.Unlock()
+
+	if sessionCopy == nil {
 		return
 	}
 
+	sm.appendHistory(sessionCopy)
+}
+
+func (sm *SessionManager) removeSessionLocked(sessionID string, endedAt time.Time) *store.Session {
+	sess, ok := sm.sessions[sessionID]
+	if !ok {
+		return nil
+	}
+
 	sess.mu.RLock()
-	now := time.Now()
 	sessionCopy := &store.Session{
 		ID:              sess.ID,
 		UserID:          sess.UserID,
@@ -252,7 +262,7 @@ func (sm *SessionManager) removeAndPersist(sessionID string) {
 		Note:            sess.Note,
 		ClientIP:        sess.RemoteAddr,
 		StartedAt:       sess.StartedAt,
-		EndedAt:         &now,
+		EndedAt:         &endedAt,
 		UploadBytes:     sess.UploadBytes,
 		DownloadBytes:   sess.DownloadBytes,
 		ConnectionCount: sess.ConnectionCount,
@@ -261,17 +271,23 @@ func (sm *SessionManager) removeAndPersist(sessionID string) {
 	sess.mu.RUnlock()
 
 	delete(sm.sessions, sessionID)
-	delete(sm.pendingClose, sessionID)
+	if timer, ok := sm.pendingClose[sessionID]; ok {
+		timer.Stop()
+		delete(sm.pendingClose, sessionID)
+	}
 	if sessionIDs, ok := sm.userIDs[sess.UserID]; ok {
 		delete(sessionIDs, sessionID)
 		if len(sessionIDs) == 0 {
 			delete(sm.userIDs, sess.UserID)
 		}
 	}
-	sm.mu.Unlock()
 
+	return sessionCopy
+}
+
+func (sm *SessionManager) appendHistory(sessionCopy *store.Session) {
 	sm.logger.Info("session ended (in-memory)",
-		"session_id", sessionID,
+		"session_id", sessionCopy.ID,
 		"user_id", sessionCopy.UserID,
 		"upload_bytes", sessionCopy.UploadBytes,
 		"download_bytes", sessionCopy.DownloadBytes,
@@ -383,31 +399,33 @@ func (sm *SessionManager) cleanupLoop() {
 // cleanupStaleSessions 兜底清理：移除无活跃连接且长时间未活动的会话
 func (sm *SessionManager) cleanupStaleSessions() {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 
 	now := time.Now()
 	staleThreshold := 2 * time.Minute
-	var staleIDs []string
+	removedSessions := make([]*store.Session, 0)
 
 	for sessionID, sess := range sm.sessions {
 		sess.mu.RLock()
 		isStale := sess.ActiveConns == 0 && now.Sub(sess.LastSeen) > staleThreshold
 		sess.mu.RUnlock()
 		if isStale {
-			staleIDs = append(staleIDs, sessionID)
+			if sessionCopy := sm.removeSessionLocked(sessionID, now); sessionCopy != nil {
+				removedSessions = append(removedSessions, sessionCopy)
+			}
 		}
 	}
+
+	activeSessions := len(sm.sessions)
 	sm.mu.Unlock()
 
-	for _, sid := range staleIDs {
-		sm.removeAndPersist(sid)
+	for _, sessionCopy := range removedSessions {
+		sm.appendHistory(sessionCopy)
 	}
 
-	sm.mu.Lock()
-	if len(staleIDs) > 0 {
+	if len(removedSessions) > 0 {
 		sm.logger.Info("stale session cleanup",
-			"removed_count", len(staleIDs),
-			"active_sessions", len(sm.sessions))
+			"removed_count", len(removedSessions),
+			"active_sessions", activeSessions)
 	}
 }
 

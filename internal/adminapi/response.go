@@ -5,6 +5,8 @@ import (
 	"net/http"
 )
 
+const maxJSONBodyBytes int64 = 1 << 20
+
 // ErrorResponse 错误响应
 type ErrorResponse struct {
 	Error ErrorDetail `json:"error"`
@@ -74,6 +76,11 @@ func writeJSON(w http.ResponseWriter, code int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(data)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	return json.NewDecoder(r.Body).Decode(dst)
 }
 
 func writeError(w http.ResponseWriter, code int, errCode, errMsg string) {
