@@ -1,6 +1,17 @@
 # socks5-gateway
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 面向 Linux 部署的 SOCKS5 代理服务，提供用户管理、在线会话、流量统计，以及基于 Token 的管理 API / Web UI。项目默认使用 Docker 完成构建、测试和部署，数据库使用 SQLite。
+
+## 功能特性
+
+- **SOCKS5 代理**：支持用户名/密码认证，可按用户动态开关
+- **用户管理**：通过管理 API 创建、启用/禁用、删除用户
+- **在线会话**：实时查看当前活跃连接及其来源 IP、目标地址
+- **流量统计**：按用户汇总上下行字节数及连接次数
+- **管理 API**：基于 Token 认证的 REST API，支持 Web UI 集成
+- **轻量部署**：单一二进制 + SQLite，使用 Docker 镜像开箱即用
 
 ## 快速部署
 
@@ -75,10 +86,6 @@ make dev
 make shell
 ```
 
-## 文档导航
+## 许可证
 
-- `docs/ARCHITECTURE.md`：项目范围、模块结构、核心数据表
-- `docs/DEPLOYMENT.md`：Docker / Linux 部署与发布流程
-- `docs/DEVELOPMENT.md`：开发约定与常用工作流
-- `docs/CONFIGURATION.md`：配置项说明
-- `docs/API.md`：管理 API 概览
+本项目基于 [MIT License](LICENSE) 开源。
