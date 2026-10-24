@@ -1,0 +1,26 @@
+[package]
+name = "client-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "socks5-gateway 客户端命令行入口"
+
+[[bin]]
+name = "socks5-client"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+client-agent = { path = "../client-agent" }
+client-core = { path = "../client-core" }
+client-platform = { path = "../client-platform" }
+rpassword = { workspace = true }
+secrecy = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

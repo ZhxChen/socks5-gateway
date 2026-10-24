@@ -19,6 +19,7 @@ coverage.out
 /.claude/
 /.agents/
 /skills-lock.json
+/tmp/
 .idea/
 .vscode/
 
