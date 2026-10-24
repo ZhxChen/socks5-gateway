@@ -6,10 +6,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use client_core::{Action, AppIdentity, MatchContext, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -29,23 +29,10 @@ use crate::relay::{self, RelayOutcome};
 use crate::tracker::ConnectionState;
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use windows_sys::core::PWSTR;
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
-};
-use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
-use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-};
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 const REQUEST_MAGIC: &[u8; 4] = b"S5G1";
@@ -53,7 +40,6 @@ const RESPONSE_MAGIC: &[u8; 4] = b"S5R1";
 const FRAME_LEN: usize = 32;
 const PROTOCOL_VERSION: u8 = 1;
 
-const PIPE_BUFFER_SIZE: u32 = 65536;
 
 const STATUS_OK: u8 = 0;
 const STATUS_BLOCKED: u8 = 1;
@@ -315,7 +301,22 @@ async fn handle_connection(mut pipe: NamedPipeServer, context: Arc<AgentContext>
         guard.fail("写 Hook 成功响应失败");
         return Ok(());
     }
+
+    // nonce 经管道回传（不在 rendezvous 数据流内），使 ConnectEx 初始数据与
+    // 非阻塞 connect 的原生语义不被破坏；认证改为“管道 nonce + accept”两者齐备。
+    let mut received = [0u8; 16];
+    let nonce_ok = timeout(
+        context.settings.handshake_timeout,
+        pipe.read_exact(&mut received),
+    )
+    .await
+    .map(|result| result.is_ok())
+    .unwrap_or(false);
     drop(pipe);
+    if !nonce_ok || received != nonce {
+        guard.fail("rendezvous nonce 经管道校验失败");
+        return Ok(());
+    }
 
     let accepted = timeout(context.settings.handshake_timeout, listener.accept()).await;
     let (mut client, _) = match accepted {
@@ -329,19 +330,6 @@ async fn handle_connection(mut pipe: NamedPipeServer, context: Arc<AgentContext>
             return Ok(());
         }
     };
-
-    let mut received = [0u8; 16];
-    let nonce_ok = timeout(
-        context.settings.handshake_timeout,
-        client.read_exact(&mut received),
-    )
-    .await
-    .map(|result| result.is_ok())
-    .unwrap_or(false);
-    if !nonce_ok || received != nonce {
-        guard.fail("rendezvous nonce 校验失败");
-        return Ok(());
-    }
 
     let result = relay::relay(&mut client, &mut upstream, &context.cancel, &[]).await;
     match result {
@@ -433,126 +421,9 @@ async fn handle_dns_request(
     Ok(())
 }
 
-/// 创建带显式 DACL 的 Hook 命名管道实例：仅允许当前用户访问。
-///
-/// tokio 的 `ServerOptions` 不支持自定义安全属性，因此用原生
-/// `CreateNamedPipeW` 创建（参数与 tokio 默认行为一致），再包回
-/// `NamedPipeServer`。
+/// 创建带显式 DACL 的 Hook 命名管道实例（仅当前用户），实现见 `pipe_server` 模块。
 fn create_pipe_server(pipe_name: &str) -> Result<NamedPipeServer> {
-    let mut name: Vec<u16> = pipe_name.encode_utf16().collect();
-    name.push(0);
-    let security = pipe_security_attributes()?;
-    let handle = unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
-            PIPE_BUFFER_SIZE,
-            PIPE_BUFFER_SIZE,
-            0,
-            security,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(anyhow::Error::from(std::io::Error::last_os_error()))
-            .with_context(|| format!("创建 Hook 命名管道 {pipe_name} 失败"));
-    }
-    let server = unsafe { NamedPipeServer::from_raw_handle(handle) }?;
-    Ok(server)
-}
-
-/// 进程级缓存的管道安全属性，描述符只创建一次，随进程存活，不释放。
-struct PipeSecurity {
-    attributes: SECURITY_ATTRIBUTES,
-}
-
-unsafe impl Send for PipeSecurity {}
-unsafe impl Sync for PipeSecurity {}
-
-fn pipe_security_attributes() -> Result<&'static SECURITY_ATTRIBUTES> {
-    static SECURITY: OnceLock<Result<PipeSecurity, String>> = OnceLock::new();
-    let security = SECURITY.get_or_init(|| unsafe { init_pipe_security() });
-    security
-        .as_ref()
-        .map(|security| {
-            // 描述符地址固定，返回引用不会悬垂
-            &security.attributes
-        })
-        .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-unsafe fn init_pipe_security() -> Result<PipeSecurity, String> {
-    let sid = current_user_sid_string().map_err(|error| error.to_string())?;
-    let sddl = format!("D:P(A;;GA;;;{sid})");
-    let mut sddl_wide: Vec<u16> = sddl.encode_utf16().collect();
-    sddl_wide.push(0);
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        sddl_wide.as_ptr(),
-        SDDL_REVISION_1,
-        &mut descriptor,
-        std::ptr::null_mut(),
-    );
-    if ok == 0 {
-        return Err(format!(
-            "转换管道安全描述符失败: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(PipeSecurity {
-        attributes: SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        },
-    })
-}
-
-unsafe fn current_user_sid_string() -> Result<String> {
-    let mut token: HANDLE = std::ptr::null_mut();
-    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-        bail!("打开进程 Token 失败: {}", std::io::Error::last_os_error());
-    }
-    let mut length = 0u32;
-    let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut length);
-    if length == 0 {
-        CloseHandle(token);
-        bail!(
-            "查询 Token 用户信息大小失败: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    let mut buffer = vec![0u8; length as usize];
-    let ok = GetTokenInformation(
-        token,
-        TokenUser,
-        buffer.as_mut_ptr() as _,
-        length,
-        &mut length,
-    );
-    CloseHandle(token);
-    if ok == 0 {
-        bail!(
-            "查询 Token 用户信息失败: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    let user = &*(buffer.as_ptr() as *const TOKEN_USER);
-    let mut sid_string: PWSTR = std::ptr::null_mut();
-    if ConvertSidToStringSidW(user.User.Sid, &mut sid_string) == 0 {
-        bail!(
-            "转换用户 SID 为字符串失败: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    let mut len = 0usize;
-    while *sid_string.add(len) != 0 {
-        len += 1;
-    }
-    let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len));
-    LocalFree(sid_string as _);
-    Ok(text)
+    crate::pipe_server::create_pipe_server(pipe_name, false)
 }
 
 fn pipe_client_pid(pipe: &NamedPipeServer) -> Result<u32> {
@@ -638,16 +509,5 @@ mod tests {
         frame[8..12].copy_from_slice(&[127, 0, 0, 1]);
         frame[24] = 1;
         assert!(HookRequest::decode(&frame).is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn pipe_security_descriptor_targets_current_user() {
-        let security = pipe_security_attributes().expect("构建管道安全属性失败");
-        assert_eq!(
-            security.nLength as usize,
-            std::mem::size_of::<SECURITY_ATTRIBUTES>()
-        );
-        assert!(!security.lpSecurityDescriptor.is_null());
     }
 }

@@ -1,7 +1,9 @@
-// M1 最小 Hook：x64 主模块 IAT 的 connect / WSAConnect / getaddrinfo / GetAddrInfoW。
+// M1 最小 Hook：x64 主模块 IAT 的 connect / WSAConnect / getaddrinfo / GetAddrInfoW / WSAIoctl。
 // DNS 拦截把域名解析请求交给 agent，返回 198.18.0.0/15 内的假 IP；
 // 后续 connect 到假 IP 时由 agent 还原域名（见 tmp/plan/dns-hook-design.md）。
-// 不包含 UDP、QUIC 或 ConnectEx 处理。
+// rendezvous 的 nonce 经管道回传（不在数据流内），使非阻塞 connect 保留 WSAEWOULDBLOCK
+// 语义、ConnectEx 的初始数据与完成字节数不被破坏；WSAIoctl 拦截用于替换 ConnectEx 函数指针。
+// 不包含 UDP、QUIC 处理。
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -28,12 +30,50 @@ using WsaConnectFn = int(WSAAPI*)(SOCKET, const sockaddr*, int, LPWSABUF, LPWSAB
 using GetAddrInfoFn = int(WSAAPI*)(const char*, const char*, const ADDRINFOA*, PADDRINFOA*);
 using GetAddrInfoWFn = int(WSAAPI*)(const wchar_t*, const wchar_t*, const ADDRINFOW*,
                                     PADDRINFOW*);
+using WsaIoctlFn = int(WSAAPI*)(SOCKET, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD,
+                                LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+using ConnectExFn = BOOL(PASCAL*)(SOCKET, const sockaddr*, int, PVOID, DWORD, LPDWORD,
+                                  LPOVERLAPPED);
 
 ConnectFn g_real_connect = nullptr;
 WsaConnectFn g_real_wsa_connect = nullptr;
 GetAddrInfoFn g_real_getaddrinfo = nullptr;
 GetAddrInfoWFn g_real_getaddrinfo_w = nullptr;
+WsaIoctlFn g_real_wsaioctl = nullptr;
+std::atomic<ConnectExFn> g_real_connectex{nullptr};
 std::atomic<bool> g_installed{false};
+
+const GUID kWsaIdConnectEx = {
+    0x25a19911,
+    0xf49c,
+    0x45a3,
+    {0x9a, 0x43, 0x5b, 0x21, 0x27, 0x27, 0xd2, 0xbf}};
+
+// 惰性解析真实 ConnectEx 指针（首次 HookConnectEx 时）。
+bool EnsureRealConnectEx() {
+    ConnectExFn cached = g_real_connectex.load(std::memory_order_acquire);
+    if (cached != nullptr) {
+        return true;
+    }
+    if (g_real_wsaioctl == nullptr) {
+        return false;
+    }
+    SOCKET probe = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (probe == INVALID_SOCKET) {
+        return false;
+    }
+    ConnectExFn resolved = nullptr;
+    DWORD bytes = 0;
+    int rc = g_real_wsaioctl(probe, SIO_GET_EXTENSION_FUNCTION_POINTER, 
+                             const_cast<GUID*>(&kWsaIdConnectEx), sizeof(GUID),
+                             &resolved, sizeof(resolved), &bytes, nullptr, nullptr);
+    closesocket(probe);
+    if (rc != 0 || resolved == nullptr) {
+        return false;
+    }
+    g_real_connectex.store(resolved, std::memory_order_release);
+    return true;
+}
 
 struct HookRequest {
     char magic[4];
@@ -182,6 +222,11 @@ int ProxyConnect(SOCKET socket, const sockaddr* name, LPWSABUF caller_data) {
     HookResponse response{};
     bool ok = WriteAll(pipe, &request, sizeof(request)) &&
               ReadAll(pipe, &response, sizeof(response));
+    if (ok && response.status == 0 && response.port != 0) {
+        // nonce 经管道回传给 agent（认证不在数据流内），非阻塞 socket 的
+        // WSAEWOULDBLOCK 语义与 ConnectEx 初始数据不被破坏。
+        ok = WriteAll(pipe, response.nonce, 16);
+    }
     CloseHandle(pipe);
     if (!ok || std::memcmp(response.magic, kResponseMagic, 4) != 0 || response.version != 1) {
         return FailWith(WSAECONNREFUSED);
@@ -201,12 +246,11 @@ int ProxyConnect(SOCKET socket, const sockaddr* name, LPWSABUF caller_data) {
         socket, reinterpret_cast<const sockaddr*>(&local), sizeof(local));
     if (connected == SOCKET_ERROR) {
         int error = WSAGetLastError();
-        closesocket(socket);
-        return FailWith(error == WSAEWOULDBLOCK ? WSAECONNREFUSED : error);
-    }
-    if (!SendAll(socket, response.nonce, 16)) {
-        closesocket(socket);
-        return FailWith(WSAECONNREFUSED);
+        if (error != WSAEWOULDBLOCK) {
+            closesocket(socket);
+        }
+        // 非阻塞 connect 返回 WSAEWOULDBLOCK 属预期，连接在后台建立，保留 socket。
+        return FailWith(error);
     }
     if (caller_data != nullptr && caller_data->buf != nullptr && caller_data->len > 0) {
         if (!SendAll(socket, caller_data->buf, static_cast<int>(caller_data->len))) {
@@ -215,6 +259,88 @@ int ProxyConnect(SOCKET socket, const sockaddr* name, LPWSABUF caller_data) {
         }
     }
     return 0;
+}
+
+BOOL WSAAPI HookConnectEx(SOCKET socket, const sockaddr* name, int namelen, PVOID send_buffer,
+                          DWORD send_length, LPDWORD bytes_sent, LPOVERLAPPED overlapped);
+
+int WSAAPI HookWsaIoctl(SOCKET socket, DWORD code, LPVOID in_buffer, DWORD in_length,
+                        LPVOID out_buffer, DWORD out_length, LPDWORD out_bytes,
+                        LPWSAOVERLAPPED overlapped,
+                        LPWSAOVERLAPPED_COMPLETION_ROUTINE completion) {
+    if (g_real_wsaioctl == nullptr) {
+        return FailWith(WSAEOPNOTSUPP);
+    }
+    if (g_installed.load(std::memory_order_acquire) && code == SIO_GET_EXTENSION_FUNCTION_POINTER &&
+        in_buffer != nullptr && in_length == sizeof(GUID) && out_buffer != nullptr &&
+        out_bytes != nullptr && std::memcmp(in_buffer, &kWsaIdConnectEx, sizeof(GUID)) == 0) {
+        // 返回我们的 ConnectEx 实现，替换应用取得的函数指针。
+        if (EnsureRealConnectEx()) {
+            *static_cast<void**>(out_buffer) = reinterpret_cast<void*>(&HookConnectEx);
+            *out_bytes = sizeof(void*);
+            return 0;
+        }
+    }
+    return g_real_wsaioctl(socket, code, in_buffer, in_length, out_buffer, out_length, out_bytes,
+                           overlapped, completion);
+}
+
+// ConnectEx 只支持重叠 I/O：nonce 经管道回传后，原样调用真实 ConnectEx 连接
+// rendezvous（含应用初始数据），完成通知与字节数保持原生语义。
+BOOL WSAAPI HookConnectEx(SOCKET socket, const sockaddr* name, int namelen, PVOID send_buffer,
+                          DWORD send_length, LPDWORD bytes_sent, LPOVERLAPPED overlapped) {
+    ConnectExFn real_connectex = g_real_connectex.load(std::memory_order_acquire);
+    if (!g_installed.load(std::memory_order_acquire) || real_connectex == nullptr) {
+        WSASetLastError(WSAECONNREFUSED);
+        return FALSE;
+    }
+    if (name != nullptr && IsLoopback(name)) {
+        WSASetLastError(WSAEFAULT);
+        return FALSE;
+    }
+    if (overlapped == nullptr) {
+        WSASetLastError(WSAEINVAL);
+        return FALSE;
+    }
+
+    HookRequest request{};
+    if (!FillRequest(name, request)) {
+        WSASetLastError(WSAEAFNOSUPPORT);
+        return FALSE;
+    }
+    HANDLE pipe = OpenControlPipe();
+    if (pipe == INVALID_HANDLE_VALUE) {
+        WSASetLastError(WSAECONNREFUSED);
+        return FALSE;
+    }
+    HookResponse response{};
+    bool ok = WriteAll(pipe, &request, sizeof(request)) &&
+              ReadAll(pipe, &response, sizeof(response));
+    if (ok && response.status == 0 && response.port != 0) {
+        ok = WriteAll(pipe, response.nonce, 16);
+    }
+    CloseHandle(pipe);
+    if (!ok || std::memcmp(response.magic, kResponseMagic, 4) != 0 || response.version != 1) {
+        WSASetLastError(WSAECONNREFUSED);
+        return FALSE;
+    }
+    if (response.status != 0) {
+        WSASetLastError(response.status == 1 ? WSAEACCES : WSAECONNREFUSED);
+        return FALSE;
+    }
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_port = response.port;
+    BOOL result = real_connectex(socket, reinterpret_cast<const sockaddr*>(&local),
+                                 sizeof(local), send_buffer, send_length, bytes_sent,
+                                 overlapped);
+    if (!result) {
+        // WSA_IO_PENDING 属预期；其他错误保留原样，由应用按重叠语义处理。
+        return FALSE;
+    }
+    return TRUE;
 }
 
 bool ShouldIntercept(SOCKET socket, const sockaddr* name) {
@@ -492,6 +618,13 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     PatchIatEntry(main_module, "ws2_32.dll", "GetAddrInfoW",
                   reinterpret_cast<void*>(&HookGetAddrInfoW),
                   reinterpret_cast<void**>(&g_real_getaddrinfo_w));
+    // WSAIoctl 拦截用于在应用请求 ConnectEx 指针时替换为 Hook 实现。
+    bool wsaioctl_ok = PatchIatEntry(main_module, "ws2_32.dll", "WSAIoctl",
+                                     reinterpret_cast<void*>(&HookWsaIoctl),
+                                     reinterpret_cast<void**>(&g_real_wsaioctl));
+    if (wsaioctl_ok) {
+        EnsureRealConnectEx();
+    }
     if (connect_ok) {
         g_installed.store(true, std::memory_order_release);
         SignalReady();

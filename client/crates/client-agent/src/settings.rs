@@ -17,6 +17,8 @@ pub struct AgentSettings {
     pub recent_connections: usize,
     pub hook_ipc_enabled: bool,
     pub hook_ipc_pipe: String,
+    pub control_ipc_enabled: bool,
+    pub control_ipc_pipe: String,
 }
 
 impl AgentSettings {
@@ -57,6 +59,8 @@ impl AgentSettings {
             recent_connections: config.agent.recent_connections,
             hook_ipc_enabled: config.agent.hook_ipc_enabled,
             hook_ipc_pipe: config.agent.hook_ipc_pipe.clone(),
+            control_ipc_enabled: config.agent.control_ipc_enabled,
+            control_ipc_pipe: config.agent.control_ipc_pipe.clone(),
         })
     }
 }

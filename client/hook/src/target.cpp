@@ -1,7 +1,9 @@
-// 受控 Hook 测试程序：只使用阻塞 connect，便于 M1 验证。
+// 受控 Hook 测试程序。
 // 用法:
-//   hook-test-target <ip> <port> [--http <host>]   直连 IP 模式（默认 PING 回显）
-//   hook-test-target --dns <host> <port>           域名模式：getaddrinfo + connect + HTTP 校验
+//   hook-test-target <ip> <port> [--http <host>]   阻塞 connect（默认 PING 回显）
+//   hook-test-target --dns <host> <port>           getaddrinfo + connect + HTTP 校验
+//   hook-test-target --connectex <ip> <port>       ConnectEx（重叠 I/O）+ HTTP 校验
+//   hook-test-target --nonblocking <ip> <port>     非阻塞 connect（WSAEWOULDBLOCK）+ HTTP 校验
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <cstdio>
@@ -95,6 +97,157 @@ int RunHttp(SOCKET socket, const wchar_t* host) {
     } else {
         std::printf("HOOK_BAD_HTTP\n");
     }
+    return ok ? 0 : 1;
+}
+
+// ConnectEx 模式：重叠 I/O 连接 + HTTP 校验，验证 ConnectEx Hook 路径。
+int RunConnectEx(const wchar_t* ip, const wchar_t* port_text) {
+    SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket == INVALID_SOCKET) {
+        std::fwprintf(stderr, L"socket 失败: %d\n", WSAGetLastError());
+        return 1;
+    }
+    // ConnectEx 要求 socket 先绑定。
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    if (::bind(socket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) {
+        std::fwprintf(stderr, L"bind 失败: %d\n", WSAGetLastError());
+        closesocket(socket);
+        return 1;
+    }
+
+    GUID guid = WSAID_CONNECTEX;
+    LPFN_CONNECTEX connect_ex = nullptr;
+    DWORD bytes = 0;
+    if (::WSAIoctl(socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid),
+                   &connect_ex, sizeof(connect_ex), &bytes, nullptr,
+                   nullptr) == SOCKET_ERROR ||
+        connect_ex == nullptr) {
+        std::fwprintf(stderr, L"取得 ConnectEx 失败: %d\n", WSAGetLastError());
+        closesocket(socket);
+        return 1;
+    }
+
+    sockaddr_in target{};
+    target.sin_family = AF_INET;
+    target.sin_port = htons(static_cast<u_short>(_wtoi(port_text)));
+    if (InetPtonW(AF_INET, ip, &target.sin_addr) != 1) {
+        std::fwprintf(stderr, L"IP 地址无效: %s\n", ip);
+        closesocket(socket);
+        return 2;
+    }
+
+    WSAEVENT event = ::WSACreateEvent();
+    OVERLAPPED overlapped{};
+    overlapped.hEvent = event;
+    BOOL result = connect_ex(socket, reinterpret_cast<const sockaddr*>(&target),
+                             sizeof(target), nullptr, 0, nullptr, &overlapped);
+    if (!result && WSAGetLastError() == WSA_IO_PENDING) {
+        if (::WSAWaitForMultipleEvents(1, &event, TRUE, 15000, FALSE) != WSA_WAIT_EVENT_0) {
+            std::fwprintf(stderr, L"等待 ConnectEx 完成超时\n");
+            ::WSACloseEvent(event);
+            closesocket(socket);
+            return 1;
+        }
+        DWORD transferred = 0;
+        DWORD flags = 0;
+        if (!::WSAGetOverlappedResult(socket, &overlapped, &transferred, FALSE, &flags)) {
+            std::fwprintf(stderr, L"ConnectEx 结果失败: %d\n", WSAGetLastError());
+            ::WSACloseEvent(event);
+            closesocket(socket);
+            return 1;
+        }
+    } else if (!result) {
+        std::fwprintf(stderr, L"ConnectEx 失败: %d\n", WSAGetLastError());
+        ::WSACloseEvent(event);
+        closesocket(socket);
+        return 1;
+    }
+    ::WSACloseEvent(event);
+
+    char request[256]{};
+    int length = std::snprintf(request, sizeof(request),
+                               "GET / HTTP/1.1\r\nHost: %ls\r\nConnection: close\r\n\r\n", ip);
+    if (SendAll(socket, request, length) != length) {
+        std::fwprintf(stderr, L"send 失败: %d\n", WSAGetLastError());
+        closesocket(socket);
+        return 1;
+    }
+    char reply[256]{};
+    int received = 0;
+    if (ReadAndDrain(socket, reply, sizeof(reply), received) != 0) {
+        closesocket(socket);
+        return 1;
+    }
+    closesocket(socket);
+
+    bool ok = received >= 5 && std::memcmp(reply, "HTTP/", 5) == 0;
+    std::printf("%s\n", ok ? "HOOK_OK_CONNECTEX" : "HOOK_BAD_CONNECTEX");
+    return ok ? 0 : 1;
+}
+
+// 非阻塞模式：connect 应返回 WSAEWOULDBLOCK，等可写后发 HTTP 请求。
+int RunNonBlocking(const wchar_t* ip, const wchar_t* port_text) {
+    SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket == INVALID_SOCKET) {
+        std::fwprintf(stderr, L"socket 失败: %d\n", WSAGetLastError());
+        return 1;
+    }
+    u_long non_blocking = 1;
+    if (::ioctlsocket(socket, FIONBIO, &non_blocking) == SOCKET_ERROR) {
+        std::fwprintf(stderr, L"ioctlsocket 失败: %d\n", WSAGetLastError());
+        closesocket(socket);
+        return 1;
+    }
+
+    sockaddr_in target{};
+    target.sin_family = AF_INET;
+    target.sin_port = htons(static_cast<u_short>(_wtoi(port_text)));
+    if (InetPtonW(AF_INET, ip, &target.sin_addr) != 1) {
+        std::fwprintf(stderr, L"IP 地址无效: %s\n", ip);
+        closesocket(socket);
+        return 2;
+    }
+
+    int connected = ::connect(socket, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+    if (connected != SOCKET_ERROR) {
+        std::fwprintf(stderr, L"非阻塞 connect 未按预期返回 WSAEWOULDBLOCK\n");
+    } else {
+        int error = WSAGetLastError();
+        if (error != WSAEWOULDBLOCK) {
+            std::fwprintf(stderr, L"connect 失败: %d\n", error);
+            closesocket(socket);
+            return 1;
+        }
+        fd_set writable;
+        FD_ZERO(&writable);
+        FD_SET(socket, &writable);
+        timeval timeout{15, 0};
+        if (::select(0, nullptr, &writable, nullptr, &timeout) != 1) {
+            std::fwprintf(stderr, L"等待连接可写超时\n");
+            closesocket(socket);
+            return 1;
+        }
+    }
+
+    char request[256]{};
+    int length = std::snprintf(request, sizeof(request),
+                               "GET / HTTP/1.1\r\nHost: %ls\r\nConnection: close\r\n\r\n", ip);
+    if (SendAll(socket, request, length) != length) {
+        std::fwprintf(stderr, L"send 失败: %d\n", WSAGetLastError());
+        closesocket(socket);
+        return 1;
+    }
+    char reply[256]{};
+    int received = 0;
+    if (ReadAndDrain(socket, reply, sizeof(reply), received) != 0) {
+        closesocket(socket);
+        return 1;
+    }
+    closesocket(socket);
+
+    bool ok = received >= 5 && std::memcmp(reply, "HTTP/", 5) == 0;
+    std::printf("%s\n", ok ? "HOOK_OK_NONBLOCKING" : "HOOK_BAD_NONBLOCKING");
     return ok ? 0 : 1;
 }
 
@@ -195,13 +348,23 @@ int RunDns(const wchar_t* host, const wchar_t* port_text) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    WSADATA data{};
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+        std::fwprintf(stderr, L"WSAStartup 失败\n");
+        return 2;
+    }
     if (argc >= 4 && std::wcscmp(argv[1], L"--dns") == 0) {
-        WSADATA data{};
-        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
-            std::fwprintf(stderr, L"WSAStartup 失败\n");
-            return 2;
-        }
         int result = RunDns(argv[2], argv[3]);
+        WSACleanup();
+        return result;
+    }
+    if (argc >= 4 && std::wcscmp(argv[1], L"--connectex") == 0) {
+        int result = RunConnectEx(argv[2], argv[3]);
+        WSACleanup();
+        return result;
+    }
+    if (argc >= 4 && std::wcscmp(argv[1], L"--nonblocking") == 0) {
+        int result = RunNonBlocking(argv[2], argv[3]);
         WSACleanup();
         return result;
     }
@@ -225,12 +388,6 @@ int wmain(int argc, wchar_t** argv) {
             std::fwprintf(stderr, L"用法: hook-test-target <ip> <port> [--http <host>]\n");
             return 2;
         }
-    }
-
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
-        std::fwprintf(stderr, L"WSAStartup 失败\n");
-        return 2;
     }
 
     sockaddr_in target{};

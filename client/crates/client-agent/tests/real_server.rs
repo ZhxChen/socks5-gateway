@@ -206,14 +206,32 @@ async fn hook_pipe_relays_to_real_server() {
         .unwrap_or_else(|_| real.target.authority());
     let hook_target = Target::parse_authority(&hook_target).expect("SOCKS5_TEST_HOOK_TARGET 无效");
     let port_text = hook_target.port().to_string();
+    // SOCKS5_TEST_HOOK_MODE 选 Hook 路径：http（默认，阻塞 connect）、
+    // connectex（重叠 I/O）、nonblocking（WSAEWOULDBLOCK 语义）。
+    let hook_mode = std::env::var("SOCKS5_TEST_HOOK_MODE").unwrap_or_else(|_| "http".to_string());
     let (rule_condition, target_args, expect_marker) = match &hook_target.host {
         TargetHost::Ip(std::net::IpAddr::V4(ip)) => {
             let ip_text = ip.to_string();
-            (
-                format!("ips = [\"{ip_text}/32\"]"),
-                vec![ip_text.clone(), port_text.clone(), "--http".to_string(), ip_text],
-                "HOOK_OK_HTTP",
-            )
+            let (args, marker) = match hook_mode.as_str() {
+                "connectex" => (
+                    vec!["--connectex".to_string(), ip_text.clone(), port_text.clone()],
+                    "HOOK_OK_CONNECTEX",
+                ),
+                "nonblocking" => (
+                    vec!["--nonblocking".to_string(), ip_text.clone(), port_text.clone()],
+                    "HOOK_OK_NONBLOCKING",
+                ),
+                _ => (
+                    vec![
+                        ip_text.clone(),
+                        port_text.clone(),
+                        "--http".to_string(),
+                        ip_text.clone(),
+                    ],
+                    "HOOK_OK_HTTP",
+                ),
+            };
+            (format!("ips = [\"{ip_text}/32\"]"), args, marker)
         }
         TargetHost::Ip(_) => panic!("该测试要求 IPv4 目标"),
         TargetHost::Domain(name) => (

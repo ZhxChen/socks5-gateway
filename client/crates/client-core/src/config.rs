@@ -118,6 +118,10 @@ pub struct AgentConfig {
     pub hook_ipc_enabled: bool,
     /// Hook 命名管道名称，必须位于 `\\.\pipe\` 下。
     pub hook_ipc_pipe: String,
+    /// 是否启动 CLI 控制命名管道（status/stop）；默认开启。
+    pub control_ipc_enabled: bool,
+    /// 控制命名管道名称，必须位于 `\\.\pipe\` 下。
+    pub control_ipc_pipe: String,
 }
 
 impl Default for AgentConfig {
@@ -135,6 +139,8 @@ impl Default for AgentConfig {
             recent_connections: 200,
             hook_ipc_enabled: false,
             hook_ipc_pipe: r"\\.\pipe\socks5-gateway-client".into(),
+            control_ipc_enabled: true,
+            control_ipc_pipe: r"\\.\pipe\socks5-gateway-client-control".into(),
         }
     }
 }
@@ -166,18 +172,12 @@ impl AgentConfig {
             return Err("agent.recent_connections 必须在 1..=100000 之间".into());
         }
         if self.hook_ipc_enabled {
-            if !self.hook_ipc_pipe.starts_with(r"\\.\pipe\") {
-                return Err(r"agent.hook_ipc_pipe 必须以 \\.\pipe\ 开头".into());
-            }
-            if self.hook_ipc_pipe.len() > 200 {
-                return Err("agent.hook_ipc_pipe 不能超过 200 字节".into());
-            }
-            if self
-                .hook_ipc_pipe
-                .chars()
-                .any(|ch| ch.is_control() || ch == '\0')
-            {
-                return Err("agent.hook_ipc_pipe 不能包含控制字符".into());
+            validate_pipe_name("agent.hook_ipc_pipe", &self.hook_ipc_pipe)?;
+        }
+        if self.control_ipc_enabled {
+            validate_pipe_name("agent.control_ipc_pipe", &self.control_ipc_pipe)?;
+            if self.control_ipc_pipe == self.hook_ipc_pipe {
+                return Err("agent.control_ipc_pipe 不能与 agent.hook_ipc_pipe 相同".into());
             }
         }
 
@@ -384,6 +384,19 @@ fn validate_condition_list(field: &str, values: &[String]) -> Result<(), String>
 fn validate_seconds(field: &str, value: u64, min: u64, max: u64) -> Result<(), String> {
     if !(min..=max).contains(&value) {
         return Err(format!("{field} 必须在 {min}..={max} 之间"));
+    }
+    Ok(())
+}
+
+fn validate_pipe_name(field: &str, value: &str) -> Result<(), String> {
+    if !value.starts_with(r"\\.\pipe\") {
+        return Err(format!("{field} 必须以 \\\\.\\pipe\\ 开头"));
+    }
+    if value.len() > 200 {
+        return Err(format!("{field} 不能超过 200 字节"));
+    }
+    if value.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err(format!("{field} 不能包含控制字符"));
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use client_core::{ClientConfig, Engine};
@@ -28,6 +28,7 @@ pub(crate) struct AgentContext {
     pub(crate) tracker: Arc<Tracker>,
     pub(crate) cooldowns: Arc<AuthCooldown>,
     pub(crate) fake_dns: Arc<FakeDns>,
+    pub(crate) started_at: Instant,
     pub(crate) cancel: CancellationToken,
 }
 
@@ -74,6 +75,7 @@ impl Agent {
             tracker,
             cooldowns,
             fake_dns: Arc::new(FakeDns::new()),
+            started_at: Instant::now(),
             cancel: cancel.clone(),
         });
 
@@ -170,12 +172,35 @@ impl Agent {
             None => None,
         };
 
+        #[cfg(windows)]
+        let control_task: Option<tokio::task::JoinHandle<()>> =
+            if context.settings.control_ipc_enabled {
+                let pipe = context.settings.control_ipc_pipe.clone();
+                let control_context = Arc::clone(&context);
+                let control_shutdown = shutdown.clone();
+                let control_cancel = cancel.clone();
+                Some(tokio::spawn(async move {
+                    if let Err(error) =
+                        crate::control::serve(pipe, control_context, control_shutdown, control_cancel)
+                            .await
+                    {
+                        tracing::warn!(error = %error, "控制管道服务退出");
+                    }
+                }))
+            } else {
+                None
+            };
+
         shutdown.cancelled().await;
         cancel.cancel();
 
         let _ = socks5_task.await;
         #[cfg(windows)]
         if let Some(task) = hook_task {
+            let _ = task.await;
+        }
+        #[cfg(windows)]
+        if let Some(task) = control_task {
             let _ = task.await;
         }
         if let Some(task) = http_task {

@@ -5,7 +5,8 @@
 ## 范围
 
 - 仅 Windows 10/11 x64。
-- 只 Hook 主模块 IAT 的 `connect`、`WSAConnect`；不处理 `ConnectEx`。
+- Hook 主模块 IAT 的 `connect`、`WSAConnect`、`WSAIoctl`；经 `WSAIoctl` 替换应用取得的
+  `ConnectEx` 函数指针（支持 ConnectEx 初始数据，要求 OVERLAPPED——ConnectEx 本身的要求）。
 - Hook 主模块 IAT 的 `getaddrinfo`、`GetAddrInfoW`：域名解析请求经命名管道交给 agent，返回
   198.18.0.0/15 内的假 IP；后续 connect 到假 IP 时由 agent 还原域名，使域名规则和上游远程
   解析生效（D5 修订，设计见 `tmp/plan/dns-hook-design.md`）。
@@ -89,7 +90,8 @@ scripts\build-windows.cmd test -p client-agent --test real_server hook_pipe_rela
 
 ## 已知限制
 
-- 只覆盖主模块静态 IAT；运行时加载的 DLL、延迟加载、`ConnectEx`、非阻塞/重叠 I/O 不在 M1。
+- 只覆盖主模块静态 IAT；运行时加载的 DLL、延迟加载、x86 不在 M1。
+  非阻塞 `connect`（`WSAEWOULDBLOCK` 原样返回）和 `ConnectEx`（重叠 I/O）已支持。
 - DNS 拦截只覆盖 `getaddrinfo`/`GetAddrInfoW`；`GetAddrInfoExW`、`DnsQuery_*`、`gethostbyname`、
   非 ASCII 域名、应用内置 DoH（如浏览器“安全 DNS”）和硬编码 IP 不拦截，域名规则对这些目标不生效。
 - 假 IP 段 `198.18.0.0/15` 内的地址不再对应真实目标；`ips` 规则对假 IP 无意义，域名目标用 `domains` 规则。

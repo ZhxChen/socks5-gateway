@@ -29,8 +29,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// 启动本地代理入口和转发核心
+    /// 启动本地代理入口和转发核心（前台运行，Ctrl+C 停止）
     Run(RunArgs),
+    /// 启动常驻 agent 后台进程（当前用户会话）
+    Start,
+    /// 停止常驻 agent
+    Stop,
+    /// 查询常驻 agent 状态和最近连接
+    Status,
     /// 校验配置并打印摘要，不读取密码
     Check,
     /// 解释一个目标会命中哪条规则
@@ -39,6 +45,9 @@ pub enum Command {
     Test(TestArgs),
     /// 管理 Windows 凭据管理器中的代理密码
     Credential(CredentialArgs),
+    /// （内部）常驻 agent 进程入口，由 start 拉起
+    #[command(hide = true)]
+    Agent,
 }
 
 #[derive(Debug, Args)]

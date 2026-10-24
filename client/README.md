@@ -2,7 +2,7 @@
 
 `socks5-gateway` 的 Windows 桌面代理客户端。当前实现是核心垂直切片加 M1 Hook 原型：本地 SOCKS5/HTTP CONNECT 入口、规则、直连/上游代理/阻断、上游 SOCKS5 认证、连接记录、CLI、凭据管理器自检，以及 x64 主模块 IAT 的 `connect`/`WSAConnect` 受控 Hook。GPUI、完整 Hook 兼容性、UDP/BIND 与 DNS 拦截尚未实现。
 
-当前验证：Windows 原生构建通过，`cargo test --workspace --all-targets` 的 62 个测试通过、3 个真实服务端测试默认 ignored（含 Hook 经真实服务端的代理链路测试，单独执行通过）。`cargo fmt --check` 和 `cargo clippy -- -D warnings` 已通过。受控 Hook 冒烟覆盖直连、阻断、应用规则和 agent 未运行失败关闭；Hook 命名管道以“仅当前用户”的显式 DACL 创建。
+当前验证：Windows 原生构建通过，`cargo test --workspace --all-targets` 的 74 个测试通过、3 个真实服务端测试默认 ignored（含 Hook 经真实服务端的 IP/域名代理链路测试，单独执行通过）。`cargo fmt --check` 和 `cargo clippy -- -D warnings` 已通过。受控 Hook 冒烟覆盖直连、阻断、应用规则和 agent 未运行失败关闭；Hook 命名管道以“仅当前用户”的显式 DACL 创建。支持常驻 agent：`socks5-client start/stop/status` 经控制命名管道管理（Windows）。
 
 ## Windows 构建
 

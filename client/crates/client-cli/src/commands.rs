@@ -26,6 +26,10 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
 
     match command {
         Command::Run(args) => run(&config, log_level.as_deref(), args).await,
+        Command::Start => start(&config).await,
+        Command::Stop => stop(&config).await,
+        Command::Status => status(&config).await,
+        Command::Agent => resident_agent(&config, log_level.as_deref()).await,
         Command::Check => check(&config),
         Command::Explain(args) => explain(&config, args),
         Command::Test(args) => test(&config, log_level.as_deref(), args).await,
@@ -94,8 +98,134 @@ async fn run(config_path: &Path, log_level: Option<&str>, args: RunArgs) -> Resu
     Ok(())
 }
 
-fn check(config_path: &Path) -> Result<()> {
+/// 拉起常驻 agent：以分离方式重新执行自身 `agent` 子命令，等待控制管道就绪。
+#[cfg(windows)]
+async fn start(config_path: &Path) -> Result<()> {
     let config = load_config(config_path)?;
+    if !config.agent.control_ipc_enabled {
+        bail!("配置中 agent.control_ipc_enabled = false，无法使用 start/stop/status");
+    }
+
+    let pipe = config.agent.control_ipc_pipe.clone();
+
+    // 已有 agent 在运行（前台 run 或常驻进程共用控制管道）则不再拉起。
+    if matches!(
+        client_agent::control::request(&pipe, client_agent::control::COMMAND_STATUS).await,
+        Ok((client_agent::control::RESPONSE_OK, _))
+    ) {
+        bail!("已有 agent 在运行（控制管道 {pipe} 可用）；如需重启请先 stop。");
+    }
+
+    let exe = std::env::current_exe().context("定位当前可执行文件失败")?;
+    let mut command = std::process::Command::new(&exe);
+    command
+        .arg("agent")
+        .arg("--config")
+        .arg(config_path)
+        .arg("--log-level")
+        .arg(&config.agent.log_level);
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .with_context(|| format!("启动常驻 agent 失败: {}", exe.display()))?;
+
+    // 轮询控制管道直到 agent 就绪。
+    let started = Instant::now();
+    loop {
+        match client_agent::control::request(&pipe, client_agent::control::COMMAND_STATUS).await {
+            Ok((client_agent::control::RESPONSE_OK, Some(text))) => {
+                println!("常驻 agent 已启动（{}）", text.lines().next().unwrap_or(""));
+                return Ok(());
+            }
+            Ok((code, message)) => {
+                bail!("常驻 agent 状态异常: code={code} {}", message.unwrap_or_default());
+            }
+            Err(error) => {
+                if started.elapsed() > Duration::from_secs(15) {
+                    return Err(error).context("等待常驻 agent 就绪超时");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn start(_config_path: &Path) -> Result<()> {
+    bail!("start/stop/status 目前仅支持 Windows")
+}
+
+#[cfg(windows)]
+async fn stop(config_path: &Path) -> Result<()> {
+    let pipe = load_config(config_path)?.agent.control_ipc_pipe;
+    match client_agent::control::request(&pipe, client_agent::control::COMMAND_STOP).await? {
+        (client_agent::control::RESPONSE_OK, _) => {
+            println!("已发送停止命令，agent 正在退出。");
+            Ok(())
+        }
+        (code, message) => bail!("停止失败: code={code} {}", message.unwrap_or_default()),
+    }
+}
+
+#[cfg(not(windows))]
+async fn stop(_config_path: &Path) -> Result<()> {
+    bail!("start/stop/status 目前仅支持 Windows")
+}
+
+#[cfg(windows)]
+async fn status(config_path: &Path) -> Result<()> {
+    let pipe = load_config(config_path)?.agent.control_ipc_pipe;
+    match client_agent::control::request(&pipe, client_agent::control::COMMAND_STATUS).await? {
+        (client_agent::control::RESPONSE_OK, Some(text)) => {
+            println!("{text}");
+            Ok(())
+        }
+        (code, message) => bail!("查询状态失败: code={code} {}", message.unwrap_or_default()),
+    }
+}
+
+#[cfg(not(windows))]
+async fn status(_config_path: &Path) -> Result<()> {
+    bail!("start/stop/status 目前仅支持 Windows")
+}
+
+/// `agent` 子命令：常驻进程入口。与 run 的区别是不绑定终端生命周期，
+/// 由控制管道 stop 或进程信号结束。
+async fn resident_agent(config_path: &Path, log_level: Option<&str>) -> Result<()> {
+    let config = load_config(config_path)?;
+    logging::init(log_level.unwrap_or(&config.agent.log_level))?;
+
+    let store = system_store();
+    let credentials = client_agent::resolve_credentials(&config, store.as_ref())?;
+    let agent = Agent::bind(&config, credentials).await?;
+
+    info_ready(&agent, &config);
+    let shutdown = CancellationToken::new();
+    agent.run(shutdown).await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn info_ready(agent: &Agent, config: &ClientConfig) {
+    use tracing::info;
+    info!(
+        socks5 = %agent.socks5_local_addr(),
+        http = ?agent.http_local_addr(),
+        control = %config.agent.control_ipc_pipe,
+        "常驻 agent 已就绪"
+    );
+}
+
+#[cfg(not(windows))]
+fn info_ready(_agent: &Agent, _config: &ClientConfig) {}
+
+fn check(config_path: &Path) -> Result<()> {    let config = load_config(config_path)?;
     let engine = Engine::compile(&config)?;
     let settings = AgentSettings::from_config(&config)?;
 

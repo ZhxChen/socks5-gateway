@@ -4,14 +4,18 @@
 
 mod agent;
 mod auth_cooldown;
+#[cfg(windows)]
+pub mod control;
 mod connect;
 mod credentials;
 mod direct;
 pub mod fake_dns;
-pub mod protocol;
 #[cfg(windows)]
 mod hook_ipc;
 mod http_connect;
+#[cfg(windows)]
+mod pipe_server;
+pub mod protocol;
 mod relay;
 mod settings;
 mod socks5_local;

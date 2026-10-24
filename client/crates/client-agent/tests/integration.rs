@@ -1222,8 +1222,10 @@ async fn hook_pipe_relays_and_records_app_identity() {
     let port = u16::from_be_bytes([response[6], response[7]]);
     let nonce = &response[8..24];
 
+    // nonce 经管道回传，rendezvous 连接直接承载数据。
+    client.write_all(nonce).await.unwrap();
+    drop(client);
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    stream.write_all(nonce).await.unwrap();
     stream.write_all(b"hook").await.unwrap();
     let mut echoed = [0u8; 4];
     timeout(Duration::from_secs(2), stream.read_exact(&mut echoed))
@@ -1347,6 +1349,120 @@ fn dns_request_frame(domain: &str) -> Vec<u8> {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn control_pipe_reports_status_and_stop_ends_agent() {
+    let mock = start_mock_upstream(false).await;
+    let pipe = format!("{}-control", hook_pipe_name());
+    let text = format!(
+        r#"default_action = "proxy"
+default_server = "mock"
+
+[agent]
+local_socks5_listen = "127.0.0.1:0"
+local_http_connect_enabled = false
+connect_timeout_seconds = 2
+local_handshake_timeout_seconds = 3
+max_connections = 32
+recent_connections = 32
+hook_ipc_enabled = true
+hook_ipc_pipe = '{hook_pipe}'
+control_ipc_enabled = true
+control_ipc_pipe = '{pipe}'
+
+[[servers]]
+name = "mock"
+host = "127.0.0.1"
+port = {port}
+username = "alice"
+"#,
+        hook_pipe = hook_pipe_name(),
+        port = mock.addr.port(),
+    );
+    let config = ClientConfig::parse_str(&text).unwrap();
+    let agent = start_agent(config, credentials()).await;
+
+    let (status, payload) =
+        client_agent::control::request(&pipe, client_agent::control::COMMAND_STATUS)
+            .await
+            .expect("status 请求失败");
+    assert_eq!(status, client_agent::control::RESPONSE_OK);
+    let text = payload.expect("status 响应缺少文本");
+    assert!(text.contains(&format!("pid={}", std::process::id())), "{text}");
+    assert!(text.contains("活跃连接"), "{text}");
+
+    let (status, _) = client_agent::control::request(&pipe, client_agent::control::COMMAND_STOP)
+        .await
+        .expect("stop 请求失败");
+    assert_eq!(status, client_agent::control::RESPONSE_OK);
+
+    // stop 后 agent.run() 应该结束，避免测试挂起。
+    timeout(Duration::from_secs(5), agent.shutdown())
+        .await
+        .expect("stop 后 agent 未退出");
+    // 管道已随 agent 关闭，后续请求报错。
+    assert!(
+        client_agent::control::request(&pipe, client_agent::control::COMMAND_STATUS)
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn control_pipe_rejects_bad_frame_without_dying() {
+    let mock = start_mock_upstream(false).await;
+    let pipe = format!("{}-control-bad", hook_pipe_name());
+    let text = format!(
+        r#"default_action = "proxy"
+default_server = "mock"
+
+[agent]
+local_socks5_listen = "127.0.0.1:0"
+local_http_connect_enabled = false
+max_connections = 8
+recent_connections = 8
+control_ipc_enabled = true
+control_ipc_pipe = '{pipe}'
+
+[[servers]]
+name = "mock"
+host = "127.0.0.1"
+port = {port}
+username = "alice"
+"#,
+        port = mock.addr.port(),
+    );
+    let config = ClientConfig::parse_str(&text).unwrap();
+    let agent = start_agent(config, credentials()).await;
+
+    let mut client = loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe) {
+            Ok(client) => break client,
+            Err(_) => sleep(Duration::from_millis(20)).await,
+        }
+    };
+    use tokio::io::AsyncWriteExt as _;
+    let mut bad = [0u8; 8];
+    bad[0..4].copy_from_slice(b"BAD!");
+    client.write_all(&bad).await.unwrap();
+    let mut response = [0u8; 8];
+    timeout(Duration::from_secs(2), client.read_exact(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&response[0..4], b"S5C2");
+    assert_eq!(response[5], client_agent::control::RESPONSE_BAD_REQUEST);
+
+    // agent 仍存活：status 正常返回。
+    let (status, _) = client_agent::control::request(&pipe, client_agent::control::COMMAND_STATUS)
+        .await
+        .expect("畸形帧后 status 失败");
+    assert_eq!(status, client_agent::control::RESPONSE_OK);
+
+    agent.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn hook_pipe_dns_allocates_fake_ip_and_rejects_literals() {
     let mock = start_mock_upstream(false).await;
     let pipe = hook_pipe_name();
@@ -1431,10 +1547,11 @@ async fn hook_pipe_connect_restores_domain_for_upstream() {
     assert_eq!(response[5], 0);
     let port = u16::from_be_bytes([response[6], response[7]]);
     let nonce = &response[8..24];
-    drop(client);
 
+    // nonce 经管道回传，rendezvous 连接直接承载数据。
+    client.write_all(nonce).await.unwrap();
+    drop(client);
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    stream.write_all(nonce).await.unwrap();
     stream.write_all(b"hook").await.unwrap();
     let mut echoed = [0u8; 4];
     timeout(Duration::from_secs(2), stream.read_exact(&mut echoed))

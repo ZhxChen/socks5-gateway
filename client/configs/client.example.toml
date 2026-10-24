@@ -32,6 +32,9 @@ recent_connections = 200
 # Hook 原型入口；默认关闭。启用后 agent 会创建命名管道。
 hook_ipc_enabled = false
 hook_ipc_pipe = "\\\\.\\pipe\\socks5-gateway-client"
+# CLI 控制管道（start/stop/status）。默认开启；start 命令要求开启。
+control_ipc_enabled = true
+control_ipc_pipe = "\\\\.\\pipe\\socks5-gateway-client-control"
 
 [[servers]]
 name = "home"
