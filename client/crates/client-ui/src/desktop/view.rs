@@ -80,10 +80,7 @@ impl Desktop {
         };
         let active = self.field == Some(field);
         let shown = |s: &str| {
-            if !matches!(
-                field,
-                Field::Password | Field::Admin | Field::Setting(Setting::Pin | Setting::Repeat)
-            ) {
+            if !field.sensitive() {
                 s.to_string()
             } else {
                 "•".repeat(s.chars().count())
@@ -197,7 +194,8 @@ impl Desktop {
                     panel = panel.left(px(164.))
                 }
                 panel = panel
-                    .child(self.button("import-link", "＋  导入配置文件…", Command::Import, cx))
+                    .child(self.button("new-link", "＋  新建配置", Command::Create, cx))
+                    .child(self.button("import-link", "导入配置文件…", Command::Import, cx))
                     .child(self.button("manage-link", MANAGE, Command::Page(MANAGE), cx));
             }
             Menu::Settings => {
@@ -224,18 +222,33 @@ impl Desktop {
                 .items_center()
                 .py_8()
                 .gap_4()
-                .child(div().text_color(rgb(c.accent)).text_3xl().child("⇣"))
-                .child(div().text_xl().child("导入配置文件"))
+                .child(div().text_xl().child("添加第一个代理配置"))
                 .child(
                     div()
                         .text_sm()
                         .text_color(rgb(c.muted))
-                        .child("选择管理员提供的 .s5profile 或已有的 .toml"),
+                        .child("自己填写服务器信息，或导入已有的配置文件。"),
                 )
                 .child(
-                    self.button("begin", "选择配置文件…", Command::Import, cx)
-                        .bg(rgb(c.soft))
-                        .text_color(rgb(c.accent)),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            self.button("create-first", "＋  新建配置", Command::Create, cx)
+                                .bg(rgb(c.accent))
+                                .text_color(rgb(if self.dark { 0x10151c } else { 0xffffff })),
+                        )
+                        .child(
+                            self.button("begin", "导入配置文件…", Command::Import, cx)
+                                .bg(rgb(c.soft)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(c.muted))
+                        .child("支持 .s5profile 和 .toml 文件"),
                 );
         };
         let running = self.running.is_some();
@@ -396,6 +409,7 @@ impl Desktop {
             }
             Dialog::Change(change) => {
                 let title = match change {
+                    Change::Create => "断开当前代理并新建配置？",
                     Change::Select(_) => "切换配置？",
                     Change::Edit(_) => "切换配置并进入设置？",
                     Change::Delete(_, _) => "删除这份配置？",

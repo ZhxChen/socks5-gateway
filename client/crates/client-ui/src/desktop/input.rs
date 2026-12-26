@@ -163,7 +163,7 @@ impl EntityInputHandler for Desktop {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        if self.field != Some(Field::Username) {
+        if self.field?.sensitive() {
             return None;
         }
         let range = bytes(self.text(), r);

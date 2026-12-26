@@ -1,7 +1,7 @@
 //! s5profile-v1. The deployment key lets a distributed client open managed
 //! packages offline. It does not establish a security boundary against someone
 //! controlling that client. The admin password gates editing, not proxy use.
-use crate::{ClientConfig, Engine};
+use crate::{Action, AgentConfig, ClientConfig, Engine, ServerConfig};
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, OsRng, Payload},
     Aes256Gcm, KeyInit,
@@ -103,6 +103,26 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn blank(name: String) -> Self {
+        let server = ServerConfig {
+            name: "default".into(),
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: "user".into(),
+            credential_target: None,
+            connect_timeout_seconds: Some(10),
+            note: None,
+        };
+        let config = ClientConfig {
+            agent: AgentConfig::default(),
+            default_action: Action::Proxy,
+            default_server: Some(server.name.clone()),
+            servers: vec![server],
+            rules: vec![],
+        };
+        Self::new(name, config, vec![])
+    }
+
     pub fn new(name: String, config: ClientConfig, apps: Vec<Shortcut>) -> Self {
         Self {
             id: new_id(),
@@ -138,8 +158,9 @@ impl Profile {
     }
 
     /// 编辑仅替换业务数据，编号和保护策略始终沿用原配置。
-    pub fn edited(&self, config: ClientConfig, apps: Vec<Shortcut>) -> Result<Self> {
+    pub fn edited(&self, name: &str, config: ClientConfig, apps: Vec<Shortcut>) -> Result<Self> {
         let mut next = self.clone();
+        next.name = name.trim().to_owned();
         next.body = Content { config, apps };
         next.validate()?;
         Ok(next)
@@ -319,6 +340,28 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn blank_profile_is_editable_and_ready_for_proxy_rules() {
+        let p = Profile::blank("新建配置".into());
+        p.validate().unwrap();
+        let config = p.config();
+        let engine = Engine::compile(config).unwrap();
+        assert_eq!(engine.default_action(), Action::Proxy);
+        assert_eq!(engine.default_server(), Some("default"));
+        assert_eq!(config.servers.len(), 1);
+        let server = engine.server("default").unwrap();
+        assert_eq!(server.host, "127.0.0.1");
+        assert_eq!(server.port, 1080);
+        assert_eq!(server.connect_timeout_seconds, Some(10));
+        assert_eq!(server.username, "user");
+        assert!(server.credential_target.is_none() && config.agent.local_auth_token.is_none());
+        assert!(!p.encrypted() && !p.lock_connections_view);
+        assert!(p.apps().is_empty() && config.rules.is_empty());
+        let copy = Profile::decode(&p.encode(&KEY).unwrap(), "", &KEY).unwrap();
+        assert_eq!(copy.id, p.id);
+        assert_eq!(copy.name, "新建配置");
+    }
+
     #[test]
     fn legacy_and_open_round_trip() {
         let p = sample();

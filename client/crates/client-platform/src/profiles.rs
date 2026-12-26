@@ -195,6 +195,21 @@ impl<P: Protection> ProfileStore<P> {
         self.save(index)?;
         Ok(profile)
     }
+    pub fn create_blank(&mut self) -> Result<Profile> {
+        let names: std::collections::HashSet<_> = self
+            .entries()
+            .iter()
+            .map(|e| e.profile_name.trim())
+            .collect();
+        let mut name = String::from("新建配置");
+        let mut suffix = 2;
+        while names.contains(name.as_str()) {
+            name = format!("新建配置 {suffix}");
+            suffix += 1;
+        }
+        self.persist(Profile::blank(name), false)
+    }
+
     pub fn import(&mut self, text: &str, legacy_name: &str) -> Result<Profile> {
         let p = Profile::decode(text, legacy_name, &self.key).map_err(|_| invalid())?;
         self.persist(p, false)
@@ -204,11 +219,12 @@ impl<P: Protection> ProfileStore<P> {
     pub fn save_active(
         &mut self,
         id: &str,
+        name: &str,
         config: ClientConfig,
         apps: Vec<Shortcut>,
     ) -> Result<Profile> {
         let current = self.active()?.filter(|p| p.id == id).ok_or_else(invalid)?;
-        let edited = current.edited(config, apps).map_err(|_| invalid())?;
+        let edited = current.edited(name, config, apps).map_err(|_| invalid())?;
         self.persist(edited, true)
     }
 
@@ -362,6 +378,53 @@ mod tests {
         assert_eq!(Dpapi.open(&protected).unwrap(), plain);
     }
     #[test]
+    fn create_rename_and_reopen_blank_profiles() {
+        let path = std::env::temp_dir().join(new_id());
+        let credentials = Arc::new(MemoryCredentialStore::new());
+        let mem = Memory::default();
+        let open =
+            || ProfileStore::open(path.clone(), mem.clone(), credentials.clone(), [1; 32]).unwrap();
+        let mut store = open();
+        let first = store.create_blank().unwrap();
+        assert_eq!(first.name, "新建配置");
+        store.remember("alice", Some("first")).unwrap();
+        let second = store.create_blank().unwrap();
+        assert_eq!(second.name, "新建配置 2");
+        assert_ne!(first.id, second.id);
+        assert!(store.remembered().unwrap().is_none());
+        assert_eq!(store.current().unwrap().profile_id, second.id);
+        assert_eq!(store.create_blank().unwrap().name, "新建配置 3");
+        store.switch(&second.id).unwrap();
+        let mut config = second.config().clone();
+        config.servers[0].host = "proxy.example.org".into();
+        assert!(store
+            .save_active(&second.id, "  ", config.clone(), vec![])
+            .is_err());
+        assert_eq!(store.current().unwrap().profile_name, second.name);
+        assert_eq!(
+            store.active().unwrap().unwrap().config().servers[0].host,
+            "127.0.0.1"
+        );
+        store
+            .save_active(&second.id, "  办公网络  ", config, vec![])
+            .unwrap();
+        drop(store);
+        let mut store = open();
+        assert_eq!(store.current().unwrap().profile_name, "办公网络");
+        let restored = store.active().unwrap().unwrap();
+        assert_eq!(restored.id, second.id);
+        assert_eq!(restored.name, "办公网络");
+        assert_eq!(restored.config().servers[0].host, "proxy.example.org");
+        assert_eq!(store.create_blank().unwrap().name, "新建配置 2");
+        store.switch(&first.id).unwrap();
+        assert_eq!(
+            store.remembered().unwrap().unwrap().secret.expose_secret(),
+            "first"
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn edits_keep_lock_rules_shortcuts_and_local_token() {
         let path = std::env::temp_dir().join(new_id());
         let mut store = ProfileStore::open(
@@ -386,18 +449,25 @@ mod tests {
             enabled: true,
         }];
         assert!(store
-            .save_active("stale", cfg.clone(), apps.clone())
+            .save_active("stale", &p.name, cfg.clone(), apps.clone())
             .is_err());
-        store.save_active(&p.id, cfg.clone(), apps.clone()).unwrap();
+        store
+            .save_active(&p.id, "新名称", cfg.clone(), apps.clone())
+            .unwrap();
+        let renamed = store.active().unwrap().unwrap();
+        assert_eq!(renamed.name, "新名称");
+        assert!(renamed.encrypted() && renamed.lock_connections_view && renamed.verify("admin"));
         assert!(store.remembered().unwrap().is_some());
         cfg.servers[0].port = 0;
-        assert!(store.save_active(&p.id, cfg.clone(), apps.clone()).is_err());
+        assert!(store
+            .save_active(&p.id, &p.name, cfg.clone(), apps.clone())
+            .is_err());
         assert_eq!(
             store.active().unwrap().unwrap().config().servers[0].port,
             1080
         );
         cfg.servers[0].port = 1088;
-        store.save_active(&p.id, cfg, apps).unwrap();
+        store.save_active(&p.id, &p.name, cfg, apps).unwrap();
         assert!(store.remembered().unwrap().is_none());
         let saved = store.active().unwrap().unwrap();
         assert_eq!(saved.config().servers[0].port, 1088);

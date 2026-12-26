@@ -23,7 +23,7 @@ impl Setting {
             Self::Target => "目标及端口",
             Self::Label => "应用名称",
             Self::Path => "程序路径",
-            Self::Name => "方案名称",
+            Self::Name => "配置名称",
             Self::Pin => "管理员密码",
             Self::Repeat => "确认密码",
         }
@@ -141,26 +141,35 @@ impl Desktop {
         let mut config = p.config().clone();
         let mut apps = p.apps().to_vec();
         let mut changed_endpoint = false;
+        let mut name = p.name.as_str();
         match edit {
             Edit::Save => {
-                let Some(s) = config.servers.get_mut(draft.server) else {
+                name = draft.get(Setting::Name).trim();
+                if name.is_empty()
+                    || name.chars().count() > 80
+                    || name.chars().any(char::is_control)
+                {
+                    self.message = "配置名称需为 1–80 个字符。".into();
                     return;
-                };
-                let (Ok(port), Ok(timeout)) = (
-                    draft.get(Setting::Port).trim().parse::<u16>(),
-                    draft.get(Setting::Timeout).trim().parse::<u64>(),
-                ) else {
-                    self.message = "请填写有效的端口和超时时间。".into();
-                    return;
-                };
-                let host = draft.get(Setting::Host).trim();
-                changed_endpoint = s.host != host || s.port != port;
-                s.host = host.into();
-                s.port = port;
-                s.connect_timeout_seconds = Some(timeout);
-                if s.validate().is_err() {
-                    self.message = "请检查服务器地址、端口（1–65535）及超时（1–300 秒）。".into();
-                    return;
+                }
+                if let Some(s) = config.servers.get_mut(draft.server) {
+                    let (Ok(port), Ok(timeout)) = (
+                        draft.get(Setting::Port).trim().parse::<u16>(),
+                        draft.get(Setting::Timeout).trim().parse::<u64>(),
+                    ) else {
+                        self.message = "请填写有效的端口和超时时间。".into();
+                        return;
+                    };
+                    let host = draft.get(Setting::Host).trim();
+                    changed_endpoint = s.host != host || s.port != port;
+                    s.host = host.into();
+                    s.port = port;
+                    s.connect_timeout_seconds = Some(timeout);
+                    if s.validate().is_err() {
+                        self.message =
+                            "请检查服务器地址、端口（1–65535）及超时（1–300 秒）。".into();
+                        return;
+                    }
                 }
             }
             Edit::Rule(i) => {
@@ -196,8 +205,11 @@ impl Desktop {
             _ => return,
         }
         let Some(store) = &mut self.store else { return };
-        match store.save_active(&p.id, config, apps) {
+        match store.save_active(&p.id, name, config, apps) {
             Ok(next) => {
+                if matches!(edit, Edit::Save) {
+                    draft.fields[Setting::Name as usize].clone_from(&next.name);
+                }
                 if matches!(edit, Edit::AddApp) {
                     draft.fields[Setting::Label as usize].clear();
                     draft.fields[Setting::Path as usize].clear();

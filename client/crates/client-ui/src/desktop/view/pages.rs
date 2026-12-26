@@ -44,8 +44,13 @@ impl Desktop {
                         .justify_between()
                         .child(div().text_xl().child(page))
                         .child(
-                            self.button("more", "＋  导入配置文件…", Command::Import, cx)
-                                .text_color(rgb(c.accent)),
+                            row()
+                                .child(
+                                    self.button("create", "＋  新建配置", Command::Create, cx)
+                                        .bg(rgb(c.soft))
+                                        .text_color(rgb(c.accent)),
+                                )
+                                .child(self.button("more", "导入配置文件…", Command::Import, cx)),
                         ),
                 )
                 .child(self.management(cx));
@@ -94,19 +99,24 @@ impl Desktop {
                     }),
                 );
             }
-            if p.config().servers.is_empty() {
-                return panel.child(self.note("此配置未指定上游服务器。"));
-            }
             panel
-                .child(servers)
-                .child(self.input(Field::Setting(Setting::Host), cx))
-                .child(self.input(Field::Setting(Setting::Port), cx))
-                .child(self.input(Field::Setting(Setting::Timeout), cx))
-                .child(self.note("超时范围 1–300 秒。修改地址或端口会清除已保存的代理密码。"))
+                .child(self.input(Field::Setting(Setting::Name), cx))
+                .when(p.config().servers.is_empty(), |d| {
+                    d.child(self.note("此配置未指定上游服务器。"))
+                })
+                .when(!p.config().servers.is_empty(), |d| {
+                    d.when(p.config().servers.len() > 1, |d| d.child(servers))
+                        .child(self.input(Field::Setting(Setting::Host), cx))
+                        .child(self.input(Field::Setting(Setting::Port), cx))
+                        .child(self.input(Field::Setting(Setting::Timeout), cx))
+                        .child(
+                            self.note("超时范围 1–300 秒。修改地址或端口会清除已保存的代理密码。"),
+                        )
+                })
                 .child(
                     row()
                         .justify_end()
-                        .child(self.primary("保存服务器", Edit::Save, cx)),
+                        .child(self.primary("保存配置", Edit::Save, cx)),
                 )
         } else if page == SETTINGS[1] {
             panel.child(self.rules(p, cx))
@@ -124,7 +134,7 @@ impl Desktop {
             return list.child("无法读取配置目录。");
         };
         if s.entries().is_empty() {
-            return list.child(self.note("还没有配置，先导入一份配置文件。"));
+            return list.child(self.note("还没有配置，可新建或导入配置。"));
         }
         for (i, e) in s.entries().iter().enumerate() {
             let id = &e.profile_id;

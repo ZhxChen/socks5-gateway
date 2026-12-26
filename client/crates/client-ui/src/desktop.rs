@@ -18,7 +18,7 @@ mod view;
 
 const KEY: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/profile.key"));
 const SETTINGS: [&str; 4] = [
-    "服务器地址与端口",
+    "代理服务",
     "代理网段与分流规则",
     "过代理程序与参数",
     "导出配置文件",
@@ -58,6 +58,7 @@ enum Command {
     Menu(Menu),
     Home,
     Theme,
+    Create,
     Import,
     Select(String),
     Page(&'static str),
@@ -80,7 +81,16 @@ enum Field {
     Admin,
     Setting(Setting),
 }
+impl Field {
+    fn sensitive(self) -> bool {
+        matches!(
+            self,
+            Self::Password | Self::Admin | Self::Setting(Setting::Pin | Setting::Repeat)
+        )
+    }
+}
 enum Change {
+    Create,
     Edit(String),
     Delete(String, bool),
     Select(String),
@@ -224,6 +234,7 @@ impl Desktop {
                     return;
                 }
             },
+            Change::Create => false,
             Change::Delete(_, _) => true,
             Change::Edit(id) => {
                 if self.profile.as_ref().is_some_and(|p| &p.id == id) {
@@ -253,7 +264,8 @@ impl Desktop {
             self.message = "本地配置不可用。".into();
             return;
         };
-        let edit = matches!(change, Change::Edit(_));
+        let creating = matches!(change, Change::Create);
+        let edit = creating || matches!(change, Change::Edit(_));
         let result = match change {
             Change::Delete(id, clear) => {
                 let was_active = store.current().is_some_and(|e| e.profile_id == id);
@@ -283,6 +295,7 @@ impl Desktop {
                 self.page = Some(MANAGE);
                 return;
             }
+            Change::Create => store.create_blank(),
             Change::Edit(id) | Change::Select(id) => store.switch(&id),
             Change::Import(text, name) => store.import(&text, &name),
         };
@@ -292,6 +305,9 @@ impl Desktop {
                 if edit {
                     self.open_page(SETTINGS[0]);
                 }
+            }
+            Err(_) if creating => {
+                self.message = "无法新建配置，请检查本地写入权限和 Windows 登录状态。".into()
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 self.message = "无法更新，请检查本地权限或使用新配置编号。".into()
@@ -313,7 +329,7 @@ impl Desktop {
             return;
         }
         let Some(p) = &self.profile else {
-            self.message = "请先导入配置文件。".into();
+            self.message = "请先新建或导入配置。".into();
             return;
         };
         if p.encrypted() && !self.unlocked && (page != LOGS || p.lock_connections_view) {
@@ -491,6 +507,7 @@ impl Desktop {
             }
             Command::Home => self.home(),
             Command::Theme => self.dark = !self.dark,
+            Command::Create => self.request_change(Change::Create),
             Command::Import => {
                 self.home();
                 self.pick(cx)
