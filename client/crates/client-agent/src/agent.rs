@@ -42,6 +42,8 @@ pub struct Agent {
     http_listener: Option<TcpListener>,
     tasks: TaskTracker,
     cancel: CancellationToken,
+    #[cfg(windows)]
+    divert: Option<crate::windivert::Divert>,
 }
 
 impl Agent {
@@ -55,13 +57,16 @@ impl Agent {
 
         let socks5_listener = TcpListener::bind(settings.socks5_addr)
             .await
-            .with_context(|| format!("绑定本地 SOCKS5 入口 {} 失败", settings.socks5_addr))?;
+            .with_context(|| {
+                format!(
+                    "本地 SOCKS5 入口 {} 无法启动，请检查端口是否被占用",
+                    settings.socks5_addr
+                )
+            })?;
         let http_listener = match settings.http_addr {
-            Some(addr) => Some(
-                TcpListener::bind(addr)
-                    .await
-                    .with_context(|| format!("绑定本地 HTTP CONNECT 入口 {addr} 失败"))?,
-            ),
+            Some(addr) => Some(TcpListener::bind(addr).await.with_context(|| {
+                format!("本地 HTTP CONNECT 入口 {addr} 无法启动，请检查端口是否被占用")
+            })?),
             None => None,
         };
 
@@ -79,7 +84,19 @@ impl Agent {
             cancel: cancel.clone(),
         });
 
+        #[cfg(not(windows))]
+        if context.settings.transparent_proxy_enabled {
+            bail!("透明代理仅支持 Windows 10/11 x64。");
+        }
+        #[cfg(windows)]
+        let divert = if context.settings.transparent_proxy_enabled {
+            Some(crate::windivert::Divert::bind(context.clone()).await?)
+        } else {
+            None
+        };
         Ok(Self {
+            #[cfg(windows)]
+            divert,
             context,
             socks5_listener,
             http_listener,
@@ -111,6 +128,8 @@ impl Agent {
             http_listener,
             tasks,
             cancel,
+            #[cfg(windows)]
+            mut divert,
         } = self;
 
         if let Ok(addr) = socks5_listener.local_addr() {
@@ -120,6 +139,10 @@ impl Agent {
         }
 
         let limiter = Arc::new(Semaphore::new(context.settings.max_connections));
+        #[cfg(windows)]
+        if let Some(d) = divert.as_mut() {
+            d.start(context.clone(), limiter.clone(), &tasks);
+        }
         let socks5_task = tokio::spawn(accept_loop(
             socks5_listener,
             ListenerKind::Socks5,
@@ -193,8 +216,10 @@ impl Agent {
             None
         };
 
-        shutdown.cancelled().await;
+        let interrupted = tokio::select! {_=shutdown.cancelled()=>false,_=cancel.cancelled()=>true};
         cancel.cancel();
+        #[cfg(windows)]
+        drop(divert);
 
         let _ = socks5_task.await;
         #[cfg(windows)]
@@ -211,6 +236,9 @@ impl Agent {
 
         tasks.close();
         let _ = timeout(Duration::from_secs(5), tasks.wait()).await;
+        if interrupted {
+            bail!("透明代理意外停止，请检查驱动状态。");
+        }
         info!("agent stopped");
         Ok(())
     }

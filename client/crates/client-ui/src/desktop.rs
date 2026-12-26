@@ -414,9 +414,12 @@ impl Desktop {
         if p.encrypted() && p.lock_connections_view {
             config.agent.control_ipc_enabled = false
         }
-        let Ok(agent) = runtime.block_on(Agent::bind(&config, credentials)) else {
-            self.message = "开启失败，请检查配置或本地端口占用。".into();
-            return;
+        let agent = match runtime.block_on(Agent::bind(&config, credentials)) {
+            Ok(agent) => agent,
+            Err(error) => {
+                self.message = format!("开启失败：{error}");
+                return;
+            }
         };
         if store
             .remember(

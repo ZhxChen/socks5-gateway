@@ -13,14 +13,20 @@ pub mod fake_dns;
 #[cfg(windows)]
 mod hook_ipc;
 mod http_connect;
+#[cfg(any(windows, test))]
+mod nat;
 #[cfg(windows)]
 mod pipe_server;
 pub mod protocol;
 mod relay;
 mod settings;
+#[cfg(any(windows, test))]
+mod sniff;
 mod socks5_local;
 mod tracker;
 mod upstream;
+#[cfg(windows)]
+mod windivert;
 
 pub use agent::Agent;
 pub use auth_cooldown::AuthCooldown;

@@ -6,7 +6,7 @@ use ipnet::IpNet;
 
 use crate::config::{ClientConfig, RuleConfig, ServerConfig};
 use crate::error::ConfigError;
-use crate::model::{Action, Decision, MatchContext, RuleTrace};
+use crate::model::{Action, AppIdentity, Decision, MatchContext, RuleTrace};
 
 /// 编译后的规则引擎。规则顺序与配置文件一致，首条命中生效。
 #[derive(Debug, Clone)]
@@ -68,6 +68,33 @@ impl Engine {
 
     pub fn decide(&self, context: &MatchContext<'_>) -> Decision {
         self.evaluate(context).decision
+    }
+
+    /// 已有 IP 足以命中时，无需等待该条或后续规则的域名条件。
+    pub fn may_match_domain_before(
+        &self,
+        app: Option<&AppIdentity>,
+        ip: IpAddr,
+        port: u16,
+    ) -> bool {
+        for r in &self.rules {
+            if !r.enabled
+                || (!r.ports.is_empty() && !r.ports.iter().any(|p| p.contains(port)))
+                || r.check_app(app).is_err()
+            {
+                continue;
+            }
+            if r.ips.iter().any(|net| net.contains(ip)) {
+                return false;
+            }
+            if !r.domains.is_empty() {
+                return true;
+            }
+            if r.ips.is_empty() {
+                return false;
+            }
+        }
+        false
     }
 
     pub fn explain(&self, context: &MatchContext<'_>) -> Vec<RuleTrace> {
@@ -200,27 +227,36 @@ impl CompiledRule {
         })
     }
 
+    fn check_app(&self, app: Option<&AppIdentity>) -> Result<(), String> {
+        if self.apps.is_empty() {
+            return Ok(());
+        }
+        let app = app.ok_or("规则限定应用，但当前连接没有可信应用身份")?;
+        let path = normalize_app_path(&app.path);
+        let filename = path.rsplit('/').next().unwrap_or_default().to_lowercase();
+        if self.apps.iter().any(|pattern| {
+            wildcard_match(
+                pattern,
+                if pattern.contains('/') {
+                    &path
+                } else {
+                    &filename
+                },
+            )
+        }) {
+            Ok(())
+        } else {
+            Err(format!("应用不匹配: {}", app.path.display()))
+        }
+    }
+
     fn evaluate(&self, context: &MatchContext<'_>) -> (bool, String) {
         if !self.enabled {
             return (false, "已禁用".into());
         }
 
-        if !self.apps.is_empty() {
-            let Some(app) = context.app else {
-                return (false, "规则限定应用，但当前连接没有可信应用身份".into());
-            };
-            let path = normalize_app_path(&app.path);
-            let filename = path.rsplit('/').next().unwrap_or_default().to_lowercase();
-            if !self.apps.iter().any(|pattern| {
-                let value = if pattern.contains('/') {
-                    &path
-                } else {
-                    &filename
-                };
-                wildcard_match(pattern, value)
-            }) {
-                return (false, format!("应用不匹配: {}", app.path.display()));
-            }
+        if let Err(detail) = self.check_app(context.app) {
+            return (false, detail);
         }
 
         // 域名和 IP 同属目标主机条件。直接使用调用方提供的目标，不额外解析 DNS。
@@ -544,6 +580,46 @@ ports=["80;443,8000-8080"]
         );
         both.app = Some(&app);
         assert!(engine.explain(&both)[0].matched);
+    }
+
+    #[test]
+    fn domain_probe_obeys_order_identity_port_and_enabled_state() {
+        let engine = compile(&base(
+            r#"
+[[rules]]
+name="off"
+enabled=false
+domains=["ignored.example"]
+action="block"
+[[rules]]
+name="lan"
+ips=["10.0.0.0/8"]
+action="direct"
+[[rules]]
+name="browser"
+apps=["edge.exe"]
+ports=["443"]
+domains=["*.example.com"]
+ips=["192.0.2.1"]
+action="proxy"
+server="node"
+[[rules]]
+name="stop"
+action="block"
+[[rules]]
+name="late"
+domains=["*"]
+action="direct"
+"#,
+        ));
+        let app = AppIdentity::new("Edge.exe");
+        let ip = "203.0.113.4".parse().unwrap();
+        assert!(engine.may_match_domain_before(Some(&app), ip, 443));
+        assert!(!engine.may_match_domain_before(None, ip, 443));
+        assert!(!engine.may_match_domain_before(Some(&app), ip, 80));
+        for addr in ["10.1.2.3", "192.0.2.1"] {
+            assert!(!engine.may_match_domain_before(Some(&app), addr.parse().unwrap(), 443));
+        }
     }
 
     #[test]

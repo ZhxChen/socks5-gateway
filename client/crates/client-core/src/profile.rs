@@ -114,7 +114,10 @@ impl Profile {
             note: None,
         };
         let config = ClientConfig {
-            agent: AgentConfig::default(),
+            agent: AgentConfig {
+                transparent_proxy_enabled: true,
+                ..AgentConfig::default()
+            },
             default_action: Action::Proxy,
             default_server: Some(server.name.clone()),
             servers: vec![server],
@@ -355,6 +358,7 @@ mod tests {
         p.validate().unwrap();
         let config = p.config();
         let engine = Engine::compile(config).unwrap();
+        assert!(config.agent.transparent_proxy_enabled && config.agent.block_quic_on_proxy);
         assert_eq!(engine.default_action(), Action::Proxy);
         assert_eq!(engine.default_server(), Some("default"));
         assert_eq!(config.servers.len(), 1);
@@ -387,6 +391,8 @@ mod tests {
 
     #[test]
     fn legacy_and_open_round_trip() {
+        assert!(!sample().config().agent.transparent_proxy_enabled);
+        assert!(sample().config().agent.block_quic_on_proxy);
         let p = sample();
         let text = p.encode(&KEY).unwrap();
         assert!(text.contains("[config]") && !text.contains("alice"));

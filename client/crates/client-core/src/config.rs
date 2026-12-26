@@ -114,6 +114,10 @@ pub struct AgentConfig {
     pub auth_failure_cooldown_seconds: u64,
     pub max_connections: usize,
     pub recent_connections: usize,
+    #[serde(default)]
+    pub transparent_proxy_enabled: bool,
+    #[serde(default = "default_true")]
+    pub block_quic_on_proxy: bool,
     /// 是否启动 Hook 命名管道入口；默认关闭，只有 Hook 原型/受控测试启用。
     pub hook_ipc_enabled: bool,
     /// Hook 命名管道名称，必须位于 `\\.\pipe\` 下。
@@ -137,6 +141,8 @@ impl Default for AgentConfig {
             auth_failure_cooldown_seconds: 5,
             max_connections: 512,
             recent_connections: 200,
+            transparent_proxy_enabled: false,
+            block_quic_on_proxy: true,
             hook_ipc_enabled: false,
             hook_ipc_pipe: r"\\.\pipe\socks5-gateway-client".into(),
             control_ipc_enabled: true,

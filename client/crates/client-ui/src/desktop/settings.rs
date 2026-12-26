@@ -218,6 +218,8 @@ pub(super) enum Edit {
     RemoveApp(usize),
     AddApp,
     Browse,
+    Transparent,
+    BlockQuic,
     Enable,
     Encrypt,
     Lock,
@@ -375,6 +377,10 @@ impl Desktop {
             Edit::RemoveApp(i) if i < apps.len() => {
                 apps.remove(i);
             }
+            Edit::Transparent => {
+                config.agent.transparent_proxy_enabled = !config.agent.transparent_proxy_enabled
+            }
+            Edit::BlockQuic => config.agent.block_quic_on_proxy = !config.agent.block_quic_on_proxy,
             Edit::Enable => config.agent.hook_ipc_enabled = !config.agent.hook_ipc_enabled,
             Edit::AddApp => {
                 let label = draft.get(Setting::Label).trim();

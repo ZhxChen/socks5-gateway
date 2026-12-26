@@ -258,7 +258,9 @@ impl Desktop {
                     ),
             )
             .child(
-                self.note(if p.config().agent.hook_ipc_enabled {
+                self.note(if p.config().agent.transparent_proxy_enabled {
+                    "透明代理已启用。正常打开程序即可按名称匹配新建 TCP 连接，例如 msedge.exe。"
+                }else if p.config().agent.hook_ipc_enabled {
                     "例如 msedge.exe; chrome*.exe。请从主页快捷启动程序，才能按程序分流。"
                 } else {
                     "例如 msedge.exe; chrome*.exe。请先在「过代理程序与参数」中启用快捷启动，再从主页启动程序。"
@@ -516,6 +518,27 @@ impl Desktop {
                     "未启用"
                 }
             )))
+            .child(
+                self.button(
+                    "transparent",
+                    check(
+                        a.transparent_proxy_enabled,
+                        "启用透明代理（WinDivert，需管理员权限）",
+                    ),
+                    Command::Edit(Edit::Transparent),
+                    cx,
+                )
+                .bg(rgb(c.soft)),
+            )
+            .child(self.button(
+                "quic",
+                check(
+                    a.block_quic_on_proxy,
+                    "透明代理时阻断 QUIC（UDP 443），让支持的应用回退到 TCP",
+                ),
+                Command::Edit(Edit::BlockQuic),
+                cx,
+            ))
             .child(
                 row()
                     .child(
