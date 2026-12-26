@@ -89,7 +89,7 @@ impl Desktop {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择本地 64 位程序".into()),
+            prompt: Some("选择本地程序（.exe）".into()),
         });
         self.picking = true;
         cx.spawn(async move |this, cx| {
@@ -180,8 +180,10 @@ impl Desktop {
             return;
         }
         let settings = &profile.config().agent;
-        if !settings.hook_ipc_enabled
-            || settings.hook_ipc_pipe != client_core::AgentConfig::default().hook_ipc_pipe
+        let direct = settings.transparent_proxy_enabled;
+        if !direct
+            && (!settings.hook_ipc_enabled
+                || settings.hook_ipc_pipe != client_core::AgentConfig::default().hook_ipc_pipe)
         {
             self.message = "此配置未启用标准快捷启动，请联系配置管理员。".into();
             return;
@@ -190,30 +192,46 @@ impl Desktop {
             self.message = "找不到本地应用，请检查安装位置。".into();
             return;
         }
-        let Ok(mut dir) = std::env::current_exe() else {
-            self.message = "无法定位客户端目录。".into();
-            return;
+        let mut command = if direct {
+            // 透明代理在网络层处理新连接，无需为应用加载快捷启动组件。
+            let mut program = std::process::Command::new(&path);
+            if let Some(parent) = path.parent() {
+                program.current_dir(parent);
+            }
+            program
+        } else {
+            use std::os::windows::process::CommandExt;
+            let Ok(mut dir) = std::env::current_exe() else {
+                self.message = "无法定位客户端目录。".into();
+                return;
+            };
+            dir.pop();
+            let launcher = dir.join("socks5-hook-launcher.exe");
+            let library = dir.join("socks5hook.dll");
+            if !launcher.is_file() || !library.is_file() {
+                self.message="缺少快捷启动组件，请将 socks5-hook-launcher.exe 和 socks5hook.dll 放在客户端目录。".into();
+                return;
+            }
+            let mut program = std::process::Command::new(launcher);
+            program
+                .arg("--dll")
+                .arg(library)
+                .arg("--")
+                .arg(path)
+                .creation_flags(0x08000000); // CREATE_NO_WINDOW
+            program
         };
-        dir.pop();
-        let launcher = dir.join("socks5-hook-launcher.exe");
-        let library = dir.join("socks5hook.dll");
-        if !launcher.is_file() || !library.is_file() {
-            self.message="缺少快捷启动组件，请将 socks5-hook-launcher.exe 和 socks5hook.dll 放在客户端目录。".into();
-            return;
-        }
         self.message = "正在启动应用…".into();
         let token = token.clone();
         let result = cx.background_executor().spawn(async move {
-            use std::os::windows::process::CommandExt;
-            !token.is_cancelled()
-                && std::process::Command::new(launcher)
-                    .arg("--dll")
-                    .arg(library)
-                    .arg("--")
-                    .arg(path)
-                    .creation_flags(0x08000000) // CREATE_NO_WINDOW
-                    .status()
-                    .is_ok_and(|s| s.success())
+            if token.is_cancelled() {
+                return false;
+            }
+            if direct {
+                command.spawn().is_ok()
+            } else {
+                command.status().is_ok_and(|s| s.success())
+            }
         });
         let id = profile.id.clone();
         cx.spawn(async move |this, cx| {
@@ -225,6 +243,8 @@ impl Desktop {
                 {
                     app.message = if ok {
                         "已启动应用。"
+                    } else if direct {
+                        "启动失败，请检查程序路径或权限。"
                     } else {
                         "启动失败，请检查快捷启动组件和应用是否为 64 位。"
                     }

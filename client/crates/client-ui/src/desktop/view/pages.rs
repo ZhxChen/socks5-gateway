@@ -539,19 +539,28 @@ impl Desktop {
                 Command::Edit(Edit::BlockQuic),
                 cx,
             ))
-            .child(
-                row()
-                    .child(
-                        self.button(
-                            "enable",
-                            check(a.hook_ipc_enabled, "启用快捷启动"),
-                            Command::Edit(Edit::Enable),
-                            cx,
+            .when(a.transparent_proxy_enabled, |d| {
+                d.child(
+                    self.note(
+                        "透明代理已启用，主页可直接启动 32 位和 64 位程序。请仅启动可信应用。",
+                    ),
+                )
+            })
+            .when(!a.transparent_proxy_enabled, |d| {
+                d.child(
+                    row()
+                        .child(
+                            self.button(
+                                "enable",
+                                check(a.hook_ipc_enabled, "启用快捷启动"),
+                                Command::Edit(Edit::Enable),
+                                cx,
+                            )
+                            .bg(rgb(c.soft)),
                         )
-                        .bg(rgb(c.soft)),
-                    )
-                    .child(self.note("仅支持本地 64 位程序 · 修改后自动保存")),
-            )
+                        .child(self.note("关闭透明代理时，快捷启动仅支持本地 64 位程序。")),
+                )
+            })
             .child(list)
             .child(self.input(Field::Setting(Setting::Label), cx))
             .child(self.input(Field::Setting(Setting::Path), cx))

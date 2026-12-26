@@ -311,7 +311,12 @@ impl Desktop {
             .justify_center()
             .hover(|d| d.opacity(0.8))
             .on_click(cx.listener(|s, _, w, cx| s.handle(Command::Power, w, cx)))
-            .child(div().text_size(px(38.)).child("⏻"))
+            .child(
+                div()
+                    .font_family("Segoe UI Symbol")
+                    .text_size(px(30.))
+                    .child(if running { "■" } else { "▶" }),
+            )
             .child(div().font_weight(FontWeight::SEMIBOLD).child(if stopping {
                 "正在关闭"
             } else if running {
