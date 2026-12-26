@@ -1,4 +1,5 @@
 use super::*;
+mod pages;
 
 #[derive(Clone, Copy)]
 struct Colors {
@@ -75,10 +76,14 @@ impl Desktop {
             Field::Username => ("user", "用户名", &self.username),
             Field::Password => ("password", "密码", &self.password),
             Field::Admin => ("admin", "管理员密码", &self.admin),
+            Field::Setting(key) => (key.label(), key.label(), &self.draft.fields[key as usize]),
         };
         let active = self.field == Some(field);
         let shown = |s: &str| {
-            if field == Field::Username {
+            if !matches!(
+                field,
+                Field::Password | Field::Admin | Field::Setting(Setting::Pin | Setting::Repeat)
+            ) {
                 s.to_string()
             } else {
                 "•".repeat(s.chars().count())
@@ -302,10 +307,18 @@ impl Desktop {
                 "开启"
             }));
         let mut apps = div().flex().flex_wrap().gap_1().items_center();
-        for (i, a) in p.apps().iter().filter(|a| a.enabled).enumerate() {
+        for (i, a) in p.apps().iter().enumerate().filter(|(_, a)| a.enabled) {
             apps = apps.child(
-                self.button(("app", i), a.label.clone(), Command::Shortcut, cx)
+                self.button(("app", i), a.label.clone(), Command::Shortcut(Some(i)), cx)
+                    .max_w(px(340.))
+                    .truncate()
                     .bg(rgb(c.soft)),
+            );
+        }
+        if !p.encrypted() {
+            apps = apps.child(
+                self.button("choose", "＋  选择其他程序…", Command::Shortcut(None), cx)
+                    .text_color(rgb(c.accent)),
             );
         }
         card.child(bar)
@@ -348,7 +361,7 @@ impl Desktop {
                 )
                 .text_color(rgb(c.muted)),
             )
-            .when(p.apps().iter().any(|a| a.enabled), |d| {
+            .when(!p.encrypted() || p.apps().iter().any(|a| a.enabled), |d| {
                 d.child(
                     div()
                         .border_t_1()
@@ -364,41 +377,6 @@ impl Desktop {
                         .child(apps),
                 )
             })
-    }
-    fn secondary(&self, page: &'static str, cx: &Context<Self>) -> Div {
-        let c = self.colors();
-        let mut panel = self
-            .panel()
-            .w(px(510.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(self.button("return", "←  返回主页", Command::Home, cx))
-                    .when(self.unlocked, |d| {
-                        d.child(
-                            self.button("lock", "立即锁定", Command::Home, cx)
-                                .text_color(rgb(c.notice)),
-                        )
-                    }),
-            )
-            .child(div().text_xl().child(page));
-        if page == MANAGE {
-            panel = panel.child(self.list(cx)).child(self.button(
-                "add",
-                "＋  导入配置文件",
-                Command::Import,
-                cx,
-            ));
-        } else {
-            panel = panel.child(
-                div()
-                    .text_color(rgb(c.muted))
-                    .child("此页将在下一阶段开放。"),
-            );
-        }
-        panel
     }
     fn modal(&self, dialog: &Dialog, cx: &Context<Self>) -> Div {
         let c = self.colors();
@@ -419,15 +397,37 @@ impl Desktop {
             Dialog::Change(change) => {
                 let title = match change {
                     Change::Select(_) => "切换配置？",
+                    Change::Edit(_) => "切换配置并进入设置？",
+                    Change::Delete(_, _) => "删除这份配置？",
                     Change::Import(_, _) => "导入并使用此配置？同一编号会更新原配置。",
                 };
                 panel = panel.child(title);
-                if self.running.is_some() {
+                if let Change::Delete(id, clear) = change {
+                    let name = self
+                        .store
+                        .as_ref()
+                        .and_then(|s| s.entries().iter().find(|e| &e.profile_id == id))
+                        .map(|e| e.profile_name.clone())
+                        .unwrap_or_default();
+                    panel = panel
+                        .child(div().truncate().text_color(rgb(c.notice)).child(name))
+                        .child("此操作无法撤销，原始导入文件会保留。")
+                        .child(self.button(
+                            "clear",
+                            format!(
+                                "{}  一并清除 Windows 凭据管理器密码",
+                                if *clear { "☑" } else { "☐" }
+                            ),
+                            Command::ClearPassword,
+                            cx,
+                        ));
+                }
+                if self.needs_stop(change) {
                     panel = panel.child(
                         div()
                             .text_sm()
                             .text_color(rgb(c.notice))
-                            .child("将先断开当前代理，切换后请重新开启。"),
+                            .child("将先断开当前代理，之后请手动开启。"),
                     )
                 }
                 "确认"
@@ -531,25 +531,34 @@ impl Render for Desktop {
             .on_key_down(cx.listener(Self::key))
             .child(nav)
             .child(
-                div().id("body").flex_1().overflow_y_scroll().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .min_h_full()
-                        .py_4()
-                        .gap_2()
-                        .child(content)
-                        .child(
-                            div()
-                                .h(px(24.))
-                                .text_sm()
-                                .text_color(rgb(c.notice))
-                                .child(self.message.clone()),
-                        ),
-                ),
+                div()
+                    .id(self.page.unwrap_or("body"))
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .min_h_full()
+                            .py_4()
+                            .gap_2()
+                            .child(content),
+                    ),
             )
+            .when(!self.message.is_empty() && self.dialog.is_none(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px_4()
+                        .py_2()
+                        .text_sm()
+                        .bg(rgb(c.soft))
+                        .text_color(rgb(c.notice))
+                        .child(self.message.clone()),
+                )
+            })
             .child(
                 div()
                     .flex_none()

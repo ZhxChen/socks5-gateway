@@ -10,7 +10,10 @@ use std::{io::Read, path::PathBuf};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
+mod files;
 mod input;
+mod settings;
+use settings::{Draft, Edit, Setting};
 mod view;
 
 const KEY: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/profile.key"));
@@ -63,15 +66,23 @@ enum Command {
     Remember,
     Confirm,
     Cancel,
-    Shortcut,
+    Edit(Edit),
+    ManageEdit(String),
+    Remove(String),
+    ClearPassword,
+    Filter(Option<client_core::Action>),
+    Shortcut(Option<usize>),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
     Username,
     Password,
     Admin,
+    Setting(Setting),
 }
 enum Change {
+    Edit(String),
+    Delete(String, bool),
     Select(String),
     Import(String, String),
 }
@@ -100,6 +111,10 @@ struct Desktop {
     runtime: Option<Runtime>,
     running: Option<CancellationToken>,
     after_stop: Option<Change>,
+    draft: Draft,
+    tracker: Option<std::sync::Arc<client_agent::Tracker>>,
+    filter: Option<client_core::Action>,
+    picking: bool,
 }
 
 impl Drop for Desktop {
@@ -146,6 +161,10 @@ impl Desktop {
             runtime: Runtime::new().ok(),
             running: None,
             after_stop: None,
+            draft: Draft::default(),
+            tracker: None,
+            filter: None,
+            picking: false,
         };
         if let Some(store) = &app.store {
             match store.active() {
@@ -167,6 +186,8 @@ impl Desktop {
         self.dialog = None;
         self.admin.clear();
         self.unlocked = false;
+        self.draft = Draft::default();
+        self.filter = None;
         self.set_field(None);
     }
 
@@ -203,6 +224,14 @@ impl Desktop {
                     return;
                 }
             },
+            Change::Delete(_, _) => true,
+            Change::Edit(id) => {
+                if self.profile.as_ref().is_some_and(|p| &p.id == id) {
+                    self.open_page(SETTINGS[0]);
+                    return;
+                }
+                false
+            }
             Change::Select(id) => {
                 if self.profile.as_ref().is_some_and(|p| &p.id == id) {
                     self.home();
@@ -224,17 +253,76 @@ impl Desktop {
             self.message = "本地配置不可用。".into();
             return;
         };
+        let edit = matches!(change, Change::Edit(_));
         let result = match change {
-            Change::Select(id) => store.switch(&id),
+            Change::Delete(id, clear) => {
+                let was_active = store.current().is_some_and(|e| e.profile_id == id);
+                let result = store.remove(&id, clear);
+                let removed = !store.entries().iter().any(|e| e.profile_id == id);
+                if was_active && removed {
+                    let next = store.active();
+                    self.home();
+                    self.profile = None;
+                    self.password.clear();
+                    self.username.clear();
+                    self.remember = false;
+                    match next {
+                        Ok(Some(profile)) => self.activate(profile),
+                        Ok(None) => {}
+                        Err(_) => self.message = "无法打开下一份配置，请手动切换。".into(),
+                    }
+                }
+                if result.is_err() {
+                    self.message = if removed {
+                        "配置已移除，但本地副本清理失败。"
+                    } else {
+                        "无法删除，请检查本地文件及密码访问权限。"
+                    }
+                    .into();
+                }
+                self.page = Some(MANAGE);
+                return;
+            }
+            Change::Edit(id) | Change::Select(id) => store.switch(&id),
             Change::Import(text, name) => store.import(&text, &name),
         };
         match result {
-            Ok(profile) => self.activate(profile),
+            Ok(profile) => {
+                self.activate(profile);
+                if edit {
+                    self.open_page(SETTINGS[0]);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 self.message = "无法更新，请检查本地权限或使用新配置编号。".into()
             }
             Err(_) => self.message = "无法加载配置，请检查文件与 Windows 登录状态。".into(),
         }
+    }
+
+    fn needs_stop(&self, change: &Change) -> bool {
+        self.running.is_some()
+            && !matches!(change, Change::Delete(id,_) if self.profile.as_ref().is_some_and(|p| &p.id!=id))
+    }
+
+    fn open_page(&mut self, page: &'static str) {
+        self.set_field(None);
+        if page == MANAGE {
+            self.home();
+            self.page = Some(page);
+            return;
+        }
+        let Some(p) = &self.profile else {
+            self.message = "请先导入配置文件。".into();
+            return;
+        };
+        if p.encrypted() && !self.unlocked && (page != LOGS || p.lock_connections_view) {
+            self.dialog = Some(Dialog::Unlock(page));
+            self.set_field(Some(Field::Admin));
+            return;
+        }
+        self.page = Some(page);
+        self.draft = Draft::new(p);
     }
 
     fn pick(&mut self, cx: &mut Context<Self>) {
@@ -244,8 +332,17 @@ impl Desktop {
             multiple: false,
             prompt: Some("导入配置文件".into()),
         });
+        self.picking = true;
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = result.await else {
+            let result = result.await;
+            let _ = this.update(cx, |app, cx| {
+                app.picking = false;
+                if !matches!(result, Ok(Ok(_))) {
+                    app.message = "无法打开配置文件选择窗口。".into();
+                }
+                cx.notify();
+            });
+            let Ok(Ok(Some(paths))) = result else {
                 return;
             };
             let Some(path) = paths.first() else { return };
@@ -321,13 +418,35 @@ impl Desktop {
             return;
         }
         let token = CancellationToken::new();
+        self.tracker = Some(agent.tracker());
+        let refresh = token.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            if refresh.is_cancelled()
+                || this
+                    .update(cx, |app, cx| {
+                        if app.page == Some(LOGS) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
         let task = runtime.spawn(agent.run(token.clone()));
         self.running = Some(token);
         self.home();
         cx.spawn(async move |this, cx| {
             let success = matches!(task.await, Ok(Ok(())));
             let _ = this.update(cx, |app, cx| {
-                app.running = None;
+                if let Some(token) = app.running.take() {
+                    token.cancel();
+                }
+                app.tracker = None;
                 let next = app.after_stop.take();
                 if !success {
                     app.message = "代理已停止，请检查本地运行环境。".into()
@@ -341,17 +460,21 @@ impl Desktop {
     }
 
     fn handle(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .running
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+        if self.picking
+            || self
+                .running
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
         {
             return;
         }
         if self.dialog.is_some()
             && !matches!(
                 cmd,
-                Command::Confirm | Command::Cancel | Command::Focus(Field::Admin)
+                Command::Confirm
+                    | Command::Cancel
+                    | Command::Focus(Field::Admin)
+                    | Command::ClearPassword
             )
         {
             return;
@@ -373,22 +496,15 @@ impl Desktop {
                 self.pick(cx)
             }
             Command::Select(id) => self.request_change(Change::Select(id)),
-            Command::Page(page) => {
+            Command::Page(page) => self.open_page(page),
+            Command::ManageEdit(id) => self.request_change(Change::Edit(id)),
+            Command::Remove(id) => {
                 self.set_field(None);
-                let protected = self
-                    .profile
-                    .as_ref()
-                    .is_some_and(|p| p.encrypted() && (page != LOGS || p.lock_connections_view));
-                if page == MANAGE {
-                    self.unlocked = false;
-                    self.page = Some(page)
-                } else if self.profile.is_none() {
-                    self.message = "请先导入配置文件。".into()
-                } else if protected && !self.unlocked {
-                    self.dialog = Some(Dialog::Unlock(page));
-                    self.set_field(Some(Field::Admin));
-                } else {
-                    self.page = Some(page)
+                self.dialog = Some(Dialog::Change(Change::Delete(id, true)));
+            }
+            Command::ClearPassword => {
+                if let Some(Dialog::Change(Change::Delete(_, clear))) = &mut self.dialog {
+                    *clear = !*clear;
                 }
             }
             Command::Cancel => {
@@ -400,7 +516,7 @@ impl Desktop {
                 Some(Dialog::Unlock(page)) => {
                     if self.profile.as_ref().is_some_and(|p| p.verify(&self.admin)) {
                         self.unlocked = true;
-                        self.page = Some(page);
+                        self.open_page(page);
                         self.set_field(None);
                     } else {
                         self.message = "管理员密码不正确，请重试。".into();
@@ -410,7 +526,7 @@ impl Desktop {
                     self.selection = 0..0;
                 }
                 Some(Dialog::Change(change)) => {
-                    if self.running.is_some() {
+                    if self.needs_stop(&change) {
                         self.stop(Some(change))
                     } else {
                         self.change(change)
@@ -426,7 +542,7 @@ impl Desktop {
                 }
             }
             Command::Focus(field) => {
-                if self.running.is_none() || field == Field::Admin {
+                if self.running.is_none() || matches!(field, Field::Admin | Field::Setting(_)) {
                     self.set_field(Some(field))
                 }
             }
@@ -435,7 +551,9 @@ impl Desktop {
                     self.remember = !self.remember
                 }
             }
-            Command::Shortcut => self.message = "快捷启动将在下一阶段开放。".into(),
+            Command::Shortcut(index) => self.shortcut(index, cx),
+            Command::Edit(edit) => self.edit(edit, cx),
+            Command::Filter(filter) => self.filter = filter,
         }
         cx.notify();
     }

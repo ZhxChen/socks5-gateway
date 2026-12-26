@@ -137,6 +137,36 @@ impl Profile {
         Ok(())
     }
 
+    /// 编辑仅替换业务数据，编号和保护策略始终沿用原配置。
+    pub fn edited(&self, config: ClientConfig, apps: Vec<Shortcut>) -> Result<Self> {
+        let mut next = self.clone();
+        next.body = Content { config, apps };
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// 导出选项只作用于副本。解密导出分配新编号，不能覆盖已有的受保护配置。
+    pub fn export(
+        &self,
+        name: &str,
+        password: Option<&str>,
+        lock: bool,
+        key: &[u8; 32],
+    ) -> Result<String> {
+        let mut copy = self.clone();
+        copy.name = name.trim().into();
+        if let Some(password) = password {
+            copy.protect(password, lock)?;
+        } else {
+            if self.encrypted() {
+                copy.id = new_id();
+            }
+            copy.pin = None;
+            copy.lock_connections_view = false;
+        }
+        copy.encode(key)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.id.is_empty()
             || self.id.len() > 64
@@ -312,6 +342,34 @@ mod tests {
         let shared = p.encode(&KEY).unwrap();
         assert!(!shared.contains("only-for-this-machine"));
         assert!(!shared.contains("legacy-secret-target"));
+    }
+    #[test]
+    fn export_changes_protection_only_on_copy() {
+        let mut p = sample();
+        p.body.config.agent.local_auth_token = Some("local-private".into());
+        p.body.config.servers[0].credential_target = Some("private-target".into());
+        assert!(p.export("Office", Some(" "), true, &KEY).is_err());
+        let wire = p.export("Managed", Some("test"), true, &KEY).unwrap();
+        let locked = Profile::decode(&wire, "", &KEY).unwrap();
+        assert!(locked.encrypted() && locked.lock_connections_view && locked.verify("test"));
+        assert_eq!(locked.id, p.id);
+        assert_eq!(locked.name, "Managed");
+        assert!(!p.encrypted());
+        assert_eq!(p.name, "Office");
+        let public = Profile::decode(
+            &locked.export("Public", None, true, &KEY).unwrap(),
+            "",
+            &KEY,
+        )
+        .unwrap();
+        assert_ne!(public.id, locked.id);
+        assert!(!public.encrypted() && !public.lock_connections_view);
+        assert!(locked.encrypted());
+        for copy in [&locked, &public] {
+            assert!(copy.config().agent.local_auth_token.is_none());
+            assert!(copy.config().servers[0].credential_target.is_none());
+            assert_eq!(copy.config().servers[0].username, "user");
+        }
     }
     #[test]
     fn sealed_round_trip_and_password() {

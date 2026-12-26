@@ -1,6 +1,9 @@
 //! The index is a directory only. Authorization always uses the protected profile.
 use crate::{CredentialError, CredentialStore, StoredCredential};
-use client_core::profile::{new_id, Profile};
+use client_core::{
+    profile::{new_id, Profile, Shortcut},
+    ClientConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -194,6 +197,22 @@ impl<P: Protection> ProfileStore<P> {
     }
     pub fn import(&mut self, text: &str, legacy_name: &str) -> Result<Profile> {
         let p = Profile::decode(text, legacy_name, &self.key).map_err(|_| invalid())?;
+        self.persist(p, false)
+    }
+
+    /// 仅供本地已解锁的编辑页调用，不能用外部配置替换原有的保护策略。
+    pub fn save_active(
+        &mut self,
+        id: &str,
+        config: ClientConfig,
+        apps: Vec<Shortcut>,
+    ) -> Result<Profile> {
+        let current = self.active()?.filter(|p| p.id == id).ok_or_else(invalid)?;
+        let edited = current.edited(config, apps).map_err(|_| invalid())?;
+        self.persist(edited, true)
+    }
+
+    fn persist(&mut self, p: Profile, editing: bool) -> Result<Profile> {
         let mut index = self.index.clone();
         let mut entry = Entry {
             profile_id: p.id.clone(),
@@ -203,24 +222,23 @@ impl<P: Protection> ProfileStore<P> {
             revision: new_id(),
         };
         let mut retired = None;
+        let mut clear_password = false;
         if let Some(old) = index.profiles.iter_mut().find(|e| e.profile_id == p.id) {
             let prior = self.read(old)?;
             // A matching public ID alone must not redirect a saved password or downgrade a lock.
-            if (prior.encrypted() && !p.encrypted())
-                || (!old.username.is_empty()
-                    && p.config().servers.iter().any(|s| {
-                        !prior
-                            .config()
-                            .servers
-                            .iter()
-                            .any(|a| s.host == a.host && s.port == a.port)
-                    }))
-            {
+            let redirected = !old.username.is_empty()
+                && p.config().servers.iter().any(|s| {
+                    !prior.config().servers.iter().any(|a| {
+                        (!editing || s.name == a.name) && s.host == a.host && s.port == a.port
+                    })
+                });
+            if (prior.encrypted() && !p.encrypted()) || (redirected && !editing) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "请用新配置编号导入",
                 ));
             }
+            clear_password = redirected;
             entry.username.clone_from(&old.username);
             retired = Some(self.path(old));
             *old = entry.clone();
@@ -232,7 +250,15 @@ impl<P: Protection> ProfileStore<P> {
         let wire = p.local_snapshot(&self.key).map_err(|_| invalid())?;
         let path = self.path(&entry);
         replace(&path, &self.protection.seal(wire.as_bytes())?)?;
-        if let Err(e) = self.save(index) {
+        // Only forget after the new protected file is safely written, but before
+        // publishing an index that could send the previous password to a new host.
+        let commit = (|| {
+            if clear_password {
+                self.forget(&entry.profile_id, &entry.username)?;
+            }
+            self.save(index)
+        })();
+        if let Err(e) = commit {
             let _ = fs::remove_file(path);
             return Err(e);
         }
@@ -334,6 +360,58 @@ mod tests {
         let protected = Dpapi.seal(plain).unwrap();
         assert_ne!(protected, plain);
         assert_eq!(Dpapi.open(&protected).unwrap(), plain);
+    }
+    #[test]
+    fn edits_keep_lock_rules_shortcuts_and_local_token() {
+        let path = std::env::temp_dir().join(new_id());
+        let mut store = ProfileStore::open(
+            path.clone(),
+            Memory::default(),
+            Arc::new(MemoryCredentialStore::new()),
+            [1; 32],
+        )
+        .unwrap();
+        let text = include_str!("../../../configs/client.example.toml");
+        let mut p = store.import(text, "Office").unwrap();
+        p.protect("admin", true).unwrap();
+        store.import(&p.encode(&[1; 32]).unwrap(), "").unwrap();
+        store.remember("same", Some("password")).unwrap();
+        let mut cfg = p.config().clone();
+        cfg.agent.local_auth_token = Some("local-token".into());
+        cfg.rules.swap(0, 1);
+        cfg.rules[0].enabled = false;
+        let apps = vec![Shortcut {
+            label: "Editor".into(),
+            path: r"C:\Tools\Editor.exe".into(),
+            enabled: true,
+        }];
+        assert!(store
+            .save_active("stale", cfg.clone(), apps.clone())
+            .is_err());
+        store.save_active(&p.id, cfg.clone(), apps.clone()).unwrap();
+        assert!(store.remembered().unwrap().is_some());
+        cfg.servers[0].port = 0;
+        assert!(store.save_active(&p.id, cfg.clone(), apps.clone()).is_err());
+        assert_eq!(
+            store.active().unwrap().unwrap().config().servers[0].port,
+            1080
+        );
+        cfg.servers[0].port = 1088;
+        store.save_active(&p.id, cfg, apps).unwrap();
+        assert!(store.remembered().unwrap().is_none());
+        let saved = store.active().unwrap().unwrap();
+        assert_eq!(saved.config().servers[0].port, 1088);
+        assert!(saved.encrypted() && saved.verify("admin") && saved.lock_connections_view);
+        assert_eq!(
+            saved.config().agent.local_auth_token.as_deref(),
+            Some("local-token")
+        );
+        assert_eq!(saved.config().rules[0].name, p.config().rules[1].name);
+        assert!(!saved.config().rules[0].enabled);
+        assert_eq!(saved.apps()[0].label, "Editor");
+        store.remove(&p.id, true).unwrap();
+        fs::remove_file(path.join("index.json")).unwrap();
+        fs::remove_dir(path).unwrap();
     }
     #[test]
     fn profiles_switch_update_restart_and_delete() {

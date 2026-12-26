@@ -20,6 +20,7 @@ impl Desktop {
     pub(super) fn text(&self) -> &str {
         match self.field {
             Some(Field::Admin) => &self.admin,
+            Some(Field::Setting(key)) => &self.draft.fields[key as usize],
             Some(Field::Username) => &self.username,
             Some(Field::Password) => &self.password,
             None => "",
@@ -46,7 +47,13 @@ impl Desktop {
             .map(|r| bytes(self.text(), r))
             .or_else(|| self.marked.take())
             .unwrap_or_else(|| self.selection.clone());
-        if value.chars().any(char::is_control) || self.text().len() - r.len() + value.len() > 255 {
+        let limit = if self.field == Some(Field::Setting(Setting::Path)) {
+            32767
+        } else {
+            255
+        };
+        if value.chars().any(char::is_control) || self.text().len() - r.len() + value.len() > limit
+        {
             return;
         }
         let start = r.start;
@@ -59,6 +66,12 @@ impl Desktop {
             }
             Some(Field::Password) => self.password.replace_range(r, value),
             Some(Field::Admin) => self.admin.replace_range(r, value),
+            Some(Field::Setting(key)) => {
+                if key == Setting::Target {
+                    self.draft.diagnosis.clear();
+                }
+                self.draft.fields[key as usize].replace_range(r, value);
+            }
             None => return,
         }
         self.selection = end..end;
@@ -101,7 +114,7 @@ impl Desktop {
                 }));
             }
             _ if self.field.is_none() => return,
-            "enter" => self.handle(Command::Power, window, cx),
+            "enter" if self.page.is_none() => self.handle(Command::Power, window, cx),
             "a" if k.modifiers.control => self.selection = 0..self.text().len(),
             "v" if k.modifiers.control => {
                 if let Some(s) = cx.read_from_clipboard().and_then(|item| item.text()) {
