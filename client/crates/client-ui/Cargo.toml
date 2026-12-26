@@ -1,0 +1,23 @@
+[package]
+name = "client-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "socks5-client-ui"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+client-agent = { path = "../client-agent" }
+client-core = { path = "../client-core" }
+client-platform = { path = "../client-platform" }
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+secrecy.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[build-dependencies]
+aes-gcm = "0.10"

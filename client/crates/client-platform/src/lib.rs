@@ -207,3 +207,5 @@ mod tests {
         assert!(store.set("target", "alice", "").is_err());
     }
 }
+
+pub mod profiles;

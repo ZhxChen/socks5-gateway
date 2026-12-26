@@ -5,6 +5,7 @@
 pub mod config;
 pub mod error;
 pub mod model;
+pub mod profile;
 pub mod rules;
 
 pub use config::{AgentConfig, ClientConfig, RuleConfig, ServerConfig};

@@ -16,6 +16,9 @@ cd "$client"
 image=socks5-client-xwin:latest
 cache=socks5-client-xwin-cargo-cache
 target=x86_64-pc-windows-msvc
+# GPUI 0.3.0 使用 std::mem::DropGuard，镜像内的 1.98.1 尚未稳定该接口。
+# 使用与 Windows 原生构建相同的版本，仅安装在项目的 Cargo 缓存卷内。
+rust_version=1.101.0
 # 固定本机 Docker 引擎。仅使用 host/none，不创建 bridge 或 Compose 网络。
 export DOCKER_CONTEXT=default
 [[ $(docker info --format '{{.Name}}') == ubuntu-6f ]] || exit 1
@@ -34,11 +37,41 @@ run_build() {
     done
     docker run --rm --network="$network" --user "$(id -u):$(id -g)" \
         --env HOME=/tmp --env CARGO_HOME=/cache \
+        --env RUSTUP_HOME=/cache/rustup --env RUSTUP_TOOLCHAIN="$rust_version" \
         --mount "type=volume,src=$cache,dst=/cache" \
         --mount "type=bind,src=$client,dst=/client,readonly" \
         --mount "type=bind,src=$client/target,dst=/client/target" \
         --mount "type=bind,src=$client/build,dst=/client/build" \
         "$image" "$@"
+}
+
+prepare_rust() {
+    run_build host bash -euc '
+        if [[ ! -f "$RUSTUP_HOME/.ready-$RUSTUP_TOOLCHAIN" ]]; then
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+                --component rustfmt,clippy --target "$1" --no-self-update
+            touch "$RUSTUP_HOME/.ready-$RUSTUP_TOOLCHAIN"
+        fi
+        rustc --version
+    ' bash "$target"
+}
+
+build_release() {
+    local shaders=/client/tmp/gpui-0.3.0-shaders
+    # 在容器内部校验 8 组顶点/像素着色器，拒绝空文件和 Debug 占位产物。
+    run_build none bash -euc '
+        for shader in "$1"/{monochrome_sprite,opaque_quad,path_tile,polychrome_sprite,quad,shadow,subpixel_sprite,underline}_{vs,ps}.cso; do
+            if [[ ! -f "$shader" || $(head -c 4 "$shader") != DXBC ]]; then
+                echo "缺少或无效的 GPUI 0.3.0 着色器，请从同版本 Windows Release 构建复制到 $shader" >&2
+                exit 1
+            fi
+        done
+        echo "GPUI_SHADERS_DIR=$1 (16 DXBC)"
+    ' bash "$shaders"
+    prepare_rust
+    run_build host env GPUI_SHADERS_DIR="$shaders" \
+        cargo xwin build --locked --workspace --release --target "$target"
+    check_pe "target/$target/release/socks5-client.exe" "target/$target/release/socks5-client-ui.exe"
 }
 
 # 同时检查 PE 位数、机器架构及 DLL 标志，不能只依赖 file 的退出码。
@@ -61,17 +94,16 @@ stage() {
     case "$1" in
         image) build_image ;;
         rust-check)
+            prepare_rust
             run_build none cargo fmt --all -- --check
             run_build host cargo xwin clippy --locked --workspace --all-targets --target "$target" -- -D warnings
             ;;
         rust-test-linux)
+            prepare_rust
             run_build host cargo fetch --locked --target x86_64-unknown-linux-gnu
             run_build none cargo test --locked --offline --workspace --all-targets
             ;;
-        rust-build)
-            run_build host cargo xwin build --locked --workspace --release --target "$target"
-            check_pe "target/$target/release/socks5-client.exe"
-            ;;
+        rust-build) build_release ;;
         hook-build)
             run_build none cmake -S hook -B build/xwin -G Ninja -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_TOOLCHAIN_FILE=/client/docker/xwin-msvc-toolchain.cmake
