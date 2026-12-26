@@ -173,23 +173,25 @@ impl Agent {
         };
 
         #[cfg(windows)]
-        let control_task: Option<tokio::task::JoinHandle<()>> =
-            if context.settings.control_ipc_enabled {
-                let pipe = context.settings.control_ipc_pipe.clone();
-                let control_context = Arc::clone(&context);
-                let control_shutdown = shutdown.clone();
-                let control_cancel = cancel.clone();
-                Some(tokio::spawn(async move {
-                    if let Err(error) =
-                        crate::control::serve(pipe, control_context, control_shutdown, control_cancel)
-                            .await
-                    {
-                        tracing::warn!(error = %error, "控制管道服务退出");
-                    }
-                }))
-            } else {
-                None
-            };
+        let control_task: Option<tokio::task::JoinHandle<()>> = if context
+            .settings
+            .control_ipc_enabled
+        {
+            let pipe = context.settings.control_ipc_pipe.clone();
+            let control_context = Arc::clone(&context);
+            let control_shutdown = shutdown.clone();
+            let control_cancel = cancel.clone();
+            Some(tokio::spawn(async move {
+                if let Err(error) =
+                    crate::control::serve(pipe, control_context, control_shutdown, control_cancel)
+                        .await
+                {
+                    tracing::warn!(error = %error, "控制管道服务退出");
+                }
+            }))
+        } else {
+            None
+        };
 
         shutdown.cancelled().await;
         cancel.cancel();

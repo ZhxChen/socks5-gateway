@@ -40,7 +40,6 @@ const RESPONSE_MAGIC: &[u8; 4] = b"S5R1";
 const FRAME_LEN: usize = 32;
 const PROTOCOL_VERSION: u8 = 1;
 
-
 const STATUS_OK: u8 = 0;
 const STATUS_BLOCKED: u8 = 1;
 const STATUS_OPEN_FAILED: u8 = 2;

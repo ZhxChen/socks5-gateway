@@ -144,7 +144,10 @@ async fn start(config_path: &Path) -> Result<()> {
                 return Ok(());
             }
             Ok((code, message)) => {
-                bail!("常驻 agent 状态异常: code={code} {}", message.unwrap_or_default());
+                bail!(
+                    "常驻 agent 状态异常: code={code} {}",
+                    message.unwrap_or_default()
+                );
             }
             Err(error) => {
                 if started.elapsed() > Duration::from_secs(15) {
@@ -157,7 +160,7 @@ async fn start(config_path: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn start(_config_path: &Path) -> Result<()> {
+async fn start(_config_path: &Path) -> Result<()> {
     bail!("start/stop/status 目前仅支持 Windows")
 }
 
@@ -225,7 +228,8 @@ fn info_ready(agent: &Agent, config: &ClientConfig) {
 #[cfg(not(windows))]
 fn info_ready(_agent: &Agent, _config: &ClientConfig) {}
 
-fn check(config_path: &Path) -> Result<()> {    let config = load_config(config_path)?;
+fn check(config_path: &Path) -> Result<()> {
+    let config = load_config(config_path)?;
     let engine = Engine::compile(&config)?;
     let settings = AgentSettings::from_config(&config)?;
 

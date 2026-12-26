@@ -71,7 +71,10 @@ impl FakeDns {
         if domain.is_empty() {
             return None;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let offset = inner.next_offset;
         inner.next_offset = if offset + 1 >= FAKE_POOL_SIZE {
             1
@@ -95,7 +98,10 @@ impl FakeDns {
         if !Self::is_fake(ip) {
             return None;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mapping = inner.mappings.get_mut(&ip)?;
         mapping.last_used = Instant::now();
         Some(mapping.domain.clone())
@@ -113,7 +119,11 @@ impl FakeDns {
     }
 
     pub fn mapped_count(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mappings.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .mappings
+            .len()
     }
 }
 

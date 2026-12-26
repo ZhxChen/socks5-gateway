@@ -4,9 +4,9 @@
 
 mod agent;
 mod auth_cooldown;
+mod connect;
 #[cfg(windows)]
 pub mod control;
-mod connect;
 mod credentials;
 mod direct;
 pub mod fake_dns;

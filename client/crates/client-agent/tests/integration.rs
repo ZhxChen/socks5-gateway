@@ -9,9 +9,9 @@ use base64::Engine as _;
 use client_agent::{Agent, ConnectionRecord, ConnectionState, ResolvedCredential, Tracker};
 use client_core::{Action, ClientConfig, Target, TargetHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -1194,7 +1194,6 @@ async fn upstream_connect_stage_timeout_maps_to_socks_and_http_failures() {
     agent.shutdown().await;
 }
 
-
 #[cfg(windows)]
 #[tokio::test]
 async fn hook_pipe_relays_and_records_app_identity() {
@@ -1386,7 +1385,10 @@ username = "alice"
             .expect("status 请求失败");
     assert_eq!(status, client_agent::control::RESPONSE_OK);
     let text = payload.expect("status 响应缺少文本");
-    assert!(text.contains(&format!("pid={}", std::process::id())), "{text}");
+    assert!(
+        text.contains(&format!("pid={}", std::process::id())),
+        "{text}"
+    );
     assert!(text.contains("活跃连接"), "{text}");
 
     let (status, _) = client_agent::control::request(&pipe, client_agent::control::COMMAND_STOP)
@@ -1483,7 +1485,10 @@ async fn hook_pipe_dns_allocates_fake_ip_and_rejects_literals() {
     assert_eq!(response[5], 0);
     let octets = [response[8], response[9], response[10], response[11]];
     assert_eq!(octets[0], 198);
-    assert!(octets[1] == 18 || octets[1] == 19, "假 IP 不在 198.18.0.0/15: {octets:?}");
+    assert!(
+        octets[1] == 18 || octets[1] == 19,
+        "假 IP 不在 198.18.0.0/15: {octets:?}"
+    );
     drop(client);
 
     // IP 字面量不需要假 IP，返回请求无效。

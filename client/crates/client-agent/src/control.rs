@@ -154,9 +154,12 @@ async fn handle_connection(
     shutdown: &CancellationToken,
 ) -> Result<()> {
     let mut frame = [0u8; HEADER_LEN];
-    tokio::time::timeout(context.settings.handshake_timeout, pipe.read_exact(&mut frame))
-        .await
-        .map_err(|_| anyhow::anyhow!("读取控制请求超时"))??;
+    tokio::time::timeout(
+        context.settings.handshake_timeout,
+        pipe.read_exact(&mut frame),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("读取控制请求超时"))??;
     let command = match decode_request(&frame) {
         Ok(command) => command,
         Err(error) => {

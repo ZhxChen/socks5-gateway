@@ -1,0 +1,24 @@
+FROM rust:1.98.1-bookworm
+
+# Bookworm 默认的 LLVM 版本过旧，使用同一发行版中的 LLVM 19。
+ENV PATH="/usr/lib/llvm-19/bin:${PATH}" \
+    CARGO_BUILD_JOBS=6
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang-19 lld-19 llvm-19 cmake ninja-build file ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add x86_64-pc-windows-msvc \
+    && rustup component add rustfmt clippy
+
+RUN cargo install --locked cargo-xwin@0.25.0 xwin@0.10.0
+
+# CMake /winsysroot 使用 MS 架构目录名。cargo-xwin 的 clang-cl 后端另用其标准布局。
+ENV XWIN_ARCH=x86_64 XWIN_CACHE_DIR=/opt/cargo-xwin
+RUN xwin --accept-license --arch x86_64 splat --use-winsysroot-style \
+        --preserve-ms-arch-notation --output /opt/xwin \
+    && cargo xwin cache xwin
+
+# 首次挂载命名卷时沿用镜像内的目录权限，构建进程使用宿主用户身份。
+RUN install -d -m 1777 /cache && chmod -R a+rwX /opt/cargo-xwin
+# Debian 的 clang-19 未安装 clang-cl 入口，Clang 按调用名选择 MSVC 驱动。
+RUN ln -s /usr/lib/llvm-19/bin/clang /usr/local/bin/clang-cl && clang-cl --version
+WORKDIR /client
