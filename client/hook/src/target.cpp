@@ -4,8 +4,10 @@
 //   hook-test-target --dns <host> <port>           getaddrinfo + connect + HTTP 校验
 //   hook-test-target --connectex <ip> <port>       ConnectEx（重叠 I/O）+ HTTP 校验
 //   hook-test-target --nonblocking <ip> <port>     非阻塞 connect（WSAEWOULDBLOCK）+ HTTP 校验
+//   hook-test-target --loadlib <ip> <port>         运行时加载 hook-test-helper.dll 后发请求
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -98,6 +100,41 @@ int RunHttp(SOCKET socket, const wchar_t* host) {
         std::printf("HOOK_BAD_HTTP\n");
     }
     return ok ? 0 : 1;
+}
+
+// 运行时加载模式：Hook 安装后才加载 helper DLL，其 IAT 应被补丁，请求须经 agent。
+int RunLoadLib(const wchar_t* ip, const wchar_t* port_text) {
+    HMODULE helper = ::LoadLibraryW(L"hook-test-helper.dll");
+    if (helper == nullptr) {
+        std::fwprintf(stderr, L"加载 hook-test-helper.dll 失败: %lu\n", GetLastError());
+        return 1;
+    }
+    using DoHttpRequestFn = int(__cdecl*)(const char*, unsigned short, char*, unsigned);
+    auto do_request = reinterpret_cast<DoHttpRequestFn>(
+        ::GetProcAddress(helper, "DoHttpRequest"));
+    if (do_request == nullptr) {
+        std::fwprintf(stderr, L"未找到 DoHttpRequest 导出\n");
+        ::FreeLibrary(helper);
+        return 1;
+    }
+
+    char ip_narrow[64]{};
+    size_t index = 0;
+    for (; ip[index] != L'\0' && index + 1 < sizeof(ip_narrow); ++index) {
+        ip_narrow[index] = static_cast<char>(ip[index]);
+    }
+    ip_narrow[index] = '\0';
+
+    char reply[256]{};
+    int rc = do_request(ip_narrow, static_cast<unsigned short>(_wtoi(port_text)), reply,
+                        sizeof(reply));
+    ::FreeLibrary(helper);
+    if (rc != 0) {
+        std::fwprintf(stderr, L"DoHttpRequest 失败: rc=%d reply=%.64s\n", rc, reply);
+        return 1;
+    }
+    std::printf("HOOK_OK_LOADLIB\n");
+    return 0;
 }
 
 // ConnectEx 模式：重叠 I/O 连接 + HTTP 校验，验证 ConnectEx Hook 路径。
@@ -365,6 +402,11 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc >= 4 && std::wcscmp(argv[1], L"--nonblocking") == 0) {
         int result = RunNonBlocking(argv[2], argv[3]);
+        WSACleanup();
+        return result;
+    }
+    if (argc >= 4 && std::wcscmp(argv[1], L"--loadlib") == 0) {
+        int result = RunLoadLib(argv[2], argv[3]);
         WSACleanup();
         return result;
     }

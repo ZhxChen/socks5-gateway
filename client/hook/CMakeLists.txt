@@ -31,3 +31,8 @@ target_link_libraries(socks5-hook-launcher PRIVATE advapi32)
 add_executable(hook-test-target src/target.cpp)
 target_compile_definitions(hook-test-target PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(hook-test-target PRIVATE ws2_32)
+
+# 运行时加载测试用：模拟“网络代码在运行时 DLL”的应用（Chromium 模式）。
+add_library(hook-test-helper SHARED src/helper.cpp)
+target_compile_definitions(hook-test-helper PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(hook-test-helper PRIVATE ws2_32)

@@ -3,7 +3,8 @@
 // 后续 connect 到假 IP 时由 agent 还原域名（见 tmp/plan/dns-hook-design.md）。
 // rendezvous 的 nonce 经管道回传（不在数据流内），使非阻塞 connect 保留 WSAEWOULDBLOCK
 // 语义、ConnectEx 的初始数据与完成字节数不被破坏；WSAIoctl 拦截用于替换 ConnectEx 函数指针。
-// 不包含 UDP、QUIC 处理。
+// 运行时加载覆盖：拦截 LoadLibrary 系列，加载完成后补丁新模块 IAT（含注入时已加载模块；
+// 注入前已存在的连接不接管）。不包含 UDP、QUIC 处理。
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -12,6 +13,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <set>
+
+#include <psapi.h>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -42,6 +47,14 @@ GetAddrInfoWFn g_real_getaddrinfo_w = nullptr;
 WsaIoctlFn g_real_wsaioctl = nullptr;
 std::atomic<ConnectExFn> g_real_connectex{nullptr};
 std::atomic<bool> g_installed{false};
+
+HMODULE g_self_module = nullptr;
+std::mutex g_patch_mutex;
+std::set<void*> g_patched_modules;
+
+const char* const kInterceptedNames[] = {
+    "connect", "WSAConnect", "getaddrinfo", "GetAddrInfoW", "WSAIoctl",
+};
 
 const GUID kWsaIdConnectEx = {
     0x25a19911,
@@ -263,6 +276,128 @@ int ProxyConnect(SOCKET socket, const sockaddr* name, LPWSABUF caller_data) {
 
 BOOL WSAAPI HookConnectEx(SOCKET socket, const sockaddr* name, int namelen, PVOID send_buffer,
                           DWORD send_length, LPDWORD bytes_sent, LPOVERLAPPED overlapped);
+int WSAAPI HookConnect(SOCKET socket, const sockaddr* name, int namelen);
+int WSAAPI HookWsaConnect(SOCKET socket, const sockaddr* name, int namelen, LPWSABUF caller_data,
+                          LPWSABUF callee_data, LPQOS sqos, LPQOS gqos);
+int WSAAPI HookGetAddrInfo(const char* node, const char* service, const ADDRINFOA* hints,
+                           PADDRINFOA* res);
+int WSAAPI HookGetAddrInfoW(const wchar_t* node, const wchar_t* service,
+                            const ADDRINFOW* hints, PADDRINFOW* res);
+int WSAAPI HookWsaIoctl(SOCKET socket, DWORD code, LPVOID in_buffer, DWORD in_length,
+                        LPVOID out_buffer, DWORD out_length, LPDWORD out_bytes,
+                        LPWSAOVERLAPPED overlapped,
+                        LPWSAOVERLAPPED_COMPLETION_ROUTINE completion);
+bool PatchIatEntry(HMODULE module, const char* dll_name, const char* function_name,
+                   void* replacement, void** original);
+
+using LoadLibraryWFn = HMODULE(WINAPI*)(LPCWSTR);
+using LoadLibraryAFn = HMODULE(WINAPI*)(LPCSTR);
+using LoadLibraryExWFn = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
+using LoadLibraryExAFn = HMODULE(WINAPI*)(LPCSTR, HANDLE, DWORD);
+
+LoadLibraryWFn g_real_loadlibrary_w = nullptr;
+LoadLibraryAFn g_real_loadlibrary_a = nullptr;
+LoadLibraryExWFn g_real_loadlibrary_ex_w = nullptr;
+LoadLibraryExAFn g_real_loadlibrary_ex_a = nullptr;
+
+// 主模块 IAT 各函数对应的 Hook 实现。
+void* ReplacementFor(const char* name) {
+    if (std::strcmp(name, "connect") == 0) {
+        return reinterpret_cast<void*>(&HookConnect);
+    }
+    if (std::strcmp(name, "WSAConnect") == 0) {
+        return reinterpret_cast<void*>(&HookWsaConnect);
+    }
+    if (std::strcmp(name, "getaddrinfo") == 0) {
+        return reinterpret_cast<void*>(&HookGetAddrInfo);
+    }
+    if (std::strcmp(name, "GetAddrInfoW") == 0) {
+        return reinterpret_cast<void*>(&HookGetAddrInfoW);
+    }
+    if (std::strcmp(name, "WSAIoctl") == 0) {
+        return reinterpret_cast<void*>(&HookWsaIoctl);
+    }
+    return nullptr;
+}
+
+// 对单个模块的 IAT 应用全部 Hook（幂等；不导入 ws2_32 的模块自然跳过）。
+void PatchModuleImports(HMODULE module) {
+    if (module == nullptr || module == g_self_module) {
+        return;
+    }
+    void* base = reinterpret_cast<void*>(module);
+    std::lock_guard<std::mutex> lock(g_patch_mutex);
+    if (!g_patched_modules.insert(base).second) {
+        return;
+    }
+    for (const char* name : kInterceptedNames) {
+        void* replacement = ReplacementFor(name);
+        if (replacement == nullptr) {
+            continue;
+        }
+        void* original = nullptr;
+        PatchIatEntry(module, "ws2_32.dll", name, replacement, &original);
+    }
+}
+
+// 枚举当前所有已加载模块并补丁（覆盖注入前已加载与运行时新加载的模块）。
+// 限制：注入前已存在的网络连接不会被接管，行为如实记录于限制文档。
+void PatchLoadedModules() {
+    HMODULE modules[2048];
+    DWORD needed = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed)) {
+        return;
+    }
+    const DWORD count = needed / sizeof(HMODULE);
+    for (DWORD index = 0; index < count && index < 2048; ++index) {
+        PatchModuleImports(modules[index]);
+    }
+}
+
+void PatchAfterLoad(HMODULE module, DWORD flags) {
+    constexpr DWORD kResourceLoads =
+        LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+    if (module == nullptr || (flags & kResourceLoads) != 0) {
+        return;
+    }
+    PatchLoadedModules();
+}
+
+HMODULE WINAPI HookLoadLibraryW(LPCWSTR file) {
+    HMODULE module = g_real_loadlibrary_w != nullptr ? g_real_loadlibrary_w(file) : nullptr;
+    if (module != nullptr && g_installed.load(std::memory_order_acquire)) {
+        PatchLoadedModules();
+    }
+    return module;
+}
+
+HMODULE WINAPI HookLoadLibraryA(LPCSTR file) {
+    HMODULE module = g_real_loadlibrary_a != nullptr ? g_real_loadlibrary_a(file) : nullptr;
+    if (module != nullptr && g_installed.load(std::memory_order_acquire)) {
+        PatchLoadedModules();
+    }
+    return module;
+}
+
+HMODULE WINAPI HookLoadLibraryExW(LPCWSTR file, HANDLE file_handle, DWORD flags) {
+    HMODULE module = g_real_loadlibrary_ex_w != nullptr
+                         ? g_real_loadlibrary_ex_w(file, file_handle, flags)
+                         : nullptr;
+    if (module != nullptr && g_installed.load(std::memory_order_acquire)) {
+        PatchAfterLoad(module, flags);
+    }
+    return module;
+}
+
+HMODULE WINAPI HookLoadLibraryExA(LPCSTR file, HANDLE file_handle, DWORD flags) {
+    HMODULE module = g_real_loadlibrary_ex_a != nullptr
+                         ? g_real_loadlibrary_ex_a(file, file_handle, flags)
+                         : nullptr;
+    if (module != nullptr && g_installed.load(std::memory_order_acquire)) {
+        PatchAfterLoad(module, flags);
+    }
+    return module;
+}
 
 int WSAAPI HookWsaIoctl(SOCKET socket, DWORD code, LPVOID in_buffer, DWORD in_length,
                         LPVOID out_buffer, DWORD out_length, LPDWORD out_bytes,
@@ -604,6 +739,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         return TRUE;
     }
     DisableThreadLibraryCalls(module);
+    g_self_module = module;
     HMODULE main_module = GetModuleHandleW(nullptr);
     bool connect_ok = PatchIatEntry(main_module, "ws2_32.dll", "connect",
                                     reinterpret_cast<void*>(&HookConnect),
@@ -625,6 +761,21 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (wsaioctl_ok) {
         EnsureRealConnectEx();
     }
+    // 运行时加载覆盖：拦截 LoadLibrary 系列，加载完成后补丁新模块的 IAT；
+    // 初始化时先补丁已加载模块（注入前已存在的连接不接管，见限制文档）。
+    PatchIatEntry(main_module, "kernel32.dll", "LoadLibraryW",
+                  reinterpret_cast<void*>(&HookLoadLibraryW),
+                  reinterpret_cast<void**>(&g_real_loadlibrary_w));
+    PatchIatEntry(main_module, "kernel32.dll", "LoadLibraryA",
+                  reinterpret_cast<void*>(&HookLoadLibraryA),
+                  reinterpret_cast<void**>(&g_real_loadlibrary_a));
+    PatchIatEntry(main_module, "kernel32.dll", "LoadLibraryExW",
+                  reinterpret_cast<void*>(&HookLoadLibraryExW),
+                  reinterpret_cast<void**>(&g_real_loadlibrary_ex_w));
+    PatchIatEntry(main_module, "kernel32.dll", "LoadLibraryExA",
+                  reinterpret_cast<void*>(&HookLoadLibraryExA),
+                  reinterpret_cast<void**>(&g_real_loadlibrary_ex_a));
+    PatchLoadedModules();
     if (connect_ok) {
         g_installed.store(true, std::memory_order_release);
         SignalReady();

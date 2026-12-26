@@ -202,24 +202,37 @@ async fn hook_pipe_relays_to_real_server() {
     // Hook 只上报 IPv4 目标。默认用 SOCKS5_TEST_HOOK_TARGET（如 Docker 宿主机自身端口），
     // 避免依赖 Windows 本地 DNS：热点/内网 DNS 可能返回被干扰的 IP，服务端按 IP 连接会被重置。
     // 传域名目标时走 --dns 模式：getaddrinfo 被 Hook 拦截返回假 IP，agent 还原域名后按域名代理。
-    let hook_target = std::env::var("SOCKS5_TEST_HOOK_TARGET")
-        .unwrap_or_else(|_| real.target.authority());
+    let hook_target =
+        std::env::var("SOCKS5_TEST_HOOK_TARGET").unwrap_or_else(|_| real.target.authority());
     let hook_target = Target::parse_authority(&hook_target).expect("SOCKS5_TEST_HOOK_TARGET 无效");
     let port_text = hook_target.port().to_string();
     // SOCKS5_TEST_HOOK_MODE 选 Hook 路径：http（默认，阻塞 connect）、
-    // connectex（重叠 I/O）、nonblocking（WSAEWOULDBLOCK 语义）。
+    // connectex（重叠 I/O）、nonblocking（WSAEWOULDBLOCK 语义）、
+    // loadlib（运行时加载 helper DLL 后发请求）。
     let hook_mode = std::env::var("SOCKS5_TEST_HOOK_MODE").unwrap_or_else(|_| "http".to_string());
     let (rule_condition, target_args, expect_marker) = match &hook_target.host {
         TargetHost::Ip(std::net::IpAddr::V4(ip)) => {
             let ip_text = ip.to_string();
             let (args, marker) = match hook_mode.as_str() {
                 "connectex" => (
-                    vec!["--connectex".to_string(), ip_text.clone(), port_text.clone()],
+                    vec![
+                        "--connectex".to_string(),
+                        ip_text.clone(),
+                        port_text.clone(),
+                    ],
                     "HOOK_OK_CONNECTEX",
                 ),
                 "nonblocking" => (
-                    vec!["--nonblocking".to_string(), ip_text.clone(), port_text.clone()],
+                    vec![
+                        "--nonblocking".to_string(),
+                        ip_text.clone(),
+                        port_text.clone(),
+                    ],
                     "HOOK_OK_NONBLOCKING",
+                ),
+                "loadlib" => (
+                    vec!["--loadlib".to_string(), ip_text.clone(), port_text.clone()],
+                    "HOOK_OK_LOADLIB",
                 ),
                 _ => (
                     vec![
@@ -308,22 +321,21 @@ server = "real"
         let _ = stderr_pipe.read_to_end(&mut buffer).await;
         buffer
     };
-    let (status, stdout_bytes, stderr_bytes) =
-        match timeout(Duration::from_secs(45), async {
-            tokio::join!(child.wait(), read_stdout, read_stderr)
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                let _ = child.start_kill();
-                // 杀掉后管道写端关闭，回收已产生的输出帮助定位。
-                let mut stdout_bytes = Vec::new();
-                let _ = stdout_pipe.read_to_end(&mut stdout_bytes).await;
-                let stdout = String::from_utf8_lossy(&stdout_bytes);
-                panic!("launcher 运行超时，已终止；目标输出:\n{stdout}");
-            }
-        };
+    let (status, stdout_bytes, stderr_bytes) = match timeout(Duration::from_secs(45), async {
+        tokio::join!(child.wait(), read_stdout, read_stderr)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = child.start_kill();
+            // 杀掉后管道写端关闭，回收已产生的输出帮助定位。
+            let mut stdout_bytes = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut stdout_bytes).await;
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            panic!("launcher 运行超时，已终止；目标输出:\n{stdout}");
+        }
+    };
     let status = status.expect("等待 launcher 失败");
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
