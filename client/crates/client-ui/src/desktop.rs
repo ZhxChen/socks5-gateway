@@ -17,12 +17,7 @@ use settings::{Draft, Edit, Setting};
 mod view;
 
 const KEY: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/profile.key"));
-const SETTINGS: [&str; 4] = [
-    "代理服务",
-    "代理网段与分流规则",
-    "过代理程序与参数",
-    "导出配置文件",
-];
+const SETTINGS: [&str; 4] = ["代理服务", "代理规则", "过代理程序与参数", "导出配置文件"];
 const LOGS: &str = "连接记录";
 const MANAGE: &str = "管理配置列表";
 

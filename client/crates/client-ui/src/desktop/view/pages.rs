@@ -179,30 +179,201 @@ impl Desktop {
         list
     }
 
-    fn rules(&self, p: &Profile, cx: &Context<Self>) -> Div {
+    fn route_buttons(
+        &self,
+        p: &Profile,
+        action: Action,
+        server: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Div {
         let c = self.colors();
-        let rules = &p.config().rules;
+        let mut choices = row().flex_wrap();
+        let options = std::iter::once((Action::Direct, None))
+            .chain(
+                p.config()
+                    .servers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| (Action::Proxy, Some(i))),
+            )
+            .chain(std::iter::once((Action::Block, None)));
+        for (id, (choice, index)) in options.enumerate() {
+            let name = index.map(|i| p.config().servers[i].name.as_str());
+            let selected = choice == action && server == name;
+            choices = choices.child(
+                self.button(
+                    ("route", id),
+                    settings::action_label(choice, name),
+                    Command::Edit(Edit::Route(choice, index)),
+                    cx,
+                )
+                .when(selected, |d| {
+                    d.bg(rgb(c.soft))
+                        .text_color(rgb(c.accent))
+                        .font_weight(FontWeight::SEMIBOLD)
+                }),
+            );
+        }
+        choices
+    }
+
+    fn rule_form(&self, p: &Profile, form: &settings::RuleEditor, cx: &Context<Self>) -> Div {
+        let c = self.colors();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                row()
+                    .justify_between()
+                    .child(div().text_lg().child(if form.index.is_some() {
+                        "编辑规则"
+                    } else {
+                        "新增规则"
+                    }))
+                    .child(self.note("条件留空表示不限。同一栏内匹配任一项即可。")),
+            )
+            .child(self.input(Field::Setting(Setting::RuleName), cx))
+            .child(
+                row().child(self.note("执行动作")).child(
+                    self.route_buttons(p, form.action, form.server.as_deref(), cx)
+                        .flex_1(),
+                ),
+            )
+            .child(
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(self.input(Field::Setting(Setting::RuleApps), cx)),
+                    )
+                    .child(
+                        self.button(
+                            "pick-rule-app",
+                            "选择程序…",
+                            Command::Edit(Edit::Browse),
+                            cx,
+                        )
+                        .bg(rgb(c.soft)),
+                    ),
+            )
+            .child(
+                self.note(if p.config().agent.hook_ipc_enabled {
+                    "例如 msedge.exe; chrome*.exe。请从主页快捷启动程序，才能按程序分流。"
+                } else {
+                    "例如 msedge.exe; chrome*.exe。请先在「过代理程序与参数」中启用快捷启动，再从主页启动程序。"
+                })
+                    .text_xs(),
+            )
+            .child(self.input(Field::Setting(Setting::RuleTargets), cx))
+            .child(
+                self.note("例如 *.example.com; 10.0.0.0/8; 192.168.1.1-192.168.1.50; ::1")
+                    .text_xs(),
+            )
+            .child(self.input(Field::Setting(Setting::RulePorts), cx))
+            .child(
+                self.note("例如 80; 443; 8000-8080，也可用逗号分隔。")
+                    .text_xs(),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .child(self.button("cancel-rule", "取消", Command::Edit(Edit::CancelRule), cx))
+                    .child(self.primary("保存规则", Edit::SaveRule, cx)),
+            )
+    }
+
+    fn rules(&self, p: &Profile, cx: &Context<Self>) -> Div {
+        if let Some(form) = &self.draft.editor {
+            return self.rule_form(p, form, cx);
+        }
+        let c = self.colors();
+        let config = p.config();
+        let rules = &config.rules;
         let mut list = div()
             .id("rules")
             .flex()
             .flex_col()
-            .max_h(px(236.))
+            .max_h(px(225.))
             .overflow_y_scroll();
         for (i, r) in rules.iter().enumerate() {
-            let mut conditions = Vec::new();
-            for (name, values) in [
-                ("网段", &r.ips),
-                ("域名", &r.domains),
-                ("端口", &r.ports),
-                ("程序", &r.apps),
-            ] {
-                if !values.is_empty() {
-                    conditions.push(format!("{name}  {}", values.join("、")));
-                }
-            }
-            let action = match &r.server {
-                Some(name) => format!("{} · {name}", r.action),
-                None => r.action.to_string(),
+            let targets = r
+                .domains
+                .iter()
+                .chain(&r.ips)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            let conditions = [
+                ("程序", r.apps.join("、")),
+                ("目标", targets),
+                ("端口", r.ports.join("、")),
+            ]
+            .into_iter()
+            .filter(|(_, values)| !values.is_empty())
+            .map(|(key, values)| format!("{key}  {values}"))
+            .collect::<Vec<_>>();
+            let summary = if conditions.is_empty() {
+                "任意连接".to_owned()
+            } else {
+                conditions.join("   /   ")
+            };
+            let controls = if self.draft.deleting == Some(i) {
+                row()
+                    .child(self.button(
+                        ("keep", i),
+                        "取消",
+                        Command::Edit(Edit::AskDelete(None)),
+                        cx,
+                    ))
+                    .child(
+                        self.button(
+                            ("remove-rule", i),
+                            "确认删除",
+                            Command::Edit(Edit::DeleteRule(i)),
+                            cx,
+                        )
+                        .text_color(rgb(c.notice)),
+                    )
+            } else {
+                row()
+                    .child(
+                        self.button(
+                            ("edit-rule", i),
+                            "编辑",
+                            Command::Edit(Edit::OpenRule(Some(i))),
+                            cx,
+                        )
+                        .px_2()
+                        .text_color(rgb(c.accent)),
+                    )
+                    .when(i > 0, |d| {
+                        d.child(
+                            self.button(("up", i), "上移", Command::Edit(Edit::Move(i, i - 1)), cx)
+                                .px_2(),
+                        )
+                    })
+                    .when(i + 1 < rules.len(), |d| {
+                        d.child(
+                            self.button(
+                                ("down", i),
+                                "下移",
+                                Command::Edit(Edit::Move(i, i + 1)),
+                                cx,
+                            )
+                            .px_2(),
+                        )
+                    })
+                    .child(
+                        self.button(
+                            ("ask-delete", i),
+                            "删除",
+                            Command::Edit(Edit::AskDelete(Some(i))),
+                            cx,
+                        )
+                        .px_2()
+                        .text_color(rgb(c.notice)),
+                    )
             };
             list = list.child(
                 row()
@@ -223,50 +394,78 @@ impl Desktop {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().child(format!("{}   {}", i + 1, r.name)))
-                            .child(self.note(conditions.join("   /   ")).text_xs()),
+                            .child(
+                                row()
+                                    .child(div().flex_1().truncate().child(format!(
+                                        "{}   {}",
+                                        i + 1,
+                                        r.name
+                                    )))
+                                    .child(
+                                        self.note(settings::action_label(
+                                            r.action,
+                                            r.server.as_deref(),
+                                        ))
+                                        .max_w(px(172.))
+                                        .truncate(),
+                                    ),
+                            )
+                            .child(self.note(summary).text_xs().truncate())
+                            .when(!r.enabled, |d| d.opacity(0.6)),
                     )
-                    .child(self.note(action))
-                    .when(i > 0, |d| {
-                        d.child(self.button(
-                            ("up", i),
-                            "↑",
-                            Command::Edit(Edit::Move(i, i - 1)),
-                            cx,
-                        ))
-                    })
-                    .when(i + 1 < rules.len(), |d| {
-                        d.child(self.button(
-                            ("down", i),
-                            "↓",
-                            Command::Edit(Edit::Move(i, i + 1)),
-                            cx,
-                        ))
-                    }),
+                    .child(controls),
             );
         }
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(self.note(format!(
-                "共 {} 条 · 自上而下首次命中生效 · 默认 {} · 调整后自动保存",
-                rules.len(),
-                p.config().default_action
-            )))
+            .gap_2()
+            .child(
+                row()
+                    .justify_between()
+                    .child(self.note("从上到下，首条匹配生效。调整后自动保存。"))
+                    .child(self.primary("＋ 新增规则", Edit::OpenRule(None), cx)),
+            )
             .child(list)
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(c.edge))
+                    .child(
+                        div()
+                            .child("默认规则 (Default)")
+                            .child(self.note("没有规则匹配时使用").text_xs()),
+                    )
+                    .child(self.route_buttons(
+                        p,
+                        config.default_action,
+                        config.default_server.as_deref(),
+                        cx,
+                    )),
+            )
             .child("规则诊断")
             .child(
                 row()
+                    .flex_wrap()
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(212.))
                             .child(self.input(Field::Setting(Setting::Target), cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(196.))
+                            .child(self.input(Field::Setting(Setting::TestApp), cx)),
                     )
                     .child(self.primary("检查匹配", Edit::Explain, cx)),
             )
             .child(if self.draft.diagnosis.is_empty() {
-                self.note("按目标地址与端口预演，不发起网络请求。")
+                self.note("测试程序可选，例如 msedge.exe。仅预演规则，不发起连接。")
             } else {
                 self.note(self.draft.diagnosis.clone())
                     .text_color(rgb(c.accent))

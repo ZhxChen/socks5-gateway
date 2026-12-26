@@ -47,12 +47,15 @@ impl Desktop {
             .map(|r| bytes(self.text(), r))
             .or_else(|| self.marked.take())
             .unwrap_or_else(|| self.selection.clone());
-        let limit = if self.field == Some(Field::Setting(Setting::Path)) {
-            32767
-        } else {
-            255
+        let limit = match self.field {
+            Some(Field::Setting(Setting::Path)) => 32767,
+            Some(Field::Setting(
+                Setting::RuleApps | Setting::RuleTargets | Setting::RulePorts | Setting::TestApp,
+            )) => 4096,
+            _ => 255,
         };
-        if value.chars().any(char::is_control) || self.text().len() - r.len() + value.len() > limit
+        if value.chars().any(char::is_control)
+            || (self.text().len() - r.len() + value.len() > limit && value.len() >= r.len())
         {
             return;
         }
@@ -67,7 +70,7 @@ impl Desktop {
             Some(Field::Password) => self.password.replace_range(r, value),
             Some(Field::Admin) => self.admin.replace_range(r, value),
             Some(Field::Setting(key)) => {
-                if key == Setting::Target {
+                if matches!(key, Setting::Target | Setting::TestApp) {
                     self.draft.diagnosis.clear();
                 }
                 self.draft.fields[key as usize].replace_range(r, value);

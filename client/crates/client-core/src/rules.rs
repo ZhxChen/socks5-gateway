@@ -126,7 +126,7 @@ struct CompiledRule {
     server: Option<String>,
     apps: Vec<String>,
     domains: Vec<String>,
-    ips: Vec<IpNet>,
+    ips: Vec<IpMatcher>,
     ports: Vec<PortRange>,
 }
 
@@ -156,7 +156,14 @@ impl CompiledRule {
         let apps = rule
             .apps
             .iter()
-            .map(|pattern| normalize_app_pattern(pattern))
+            .map(|pattern| {
+                let pattern = normalize_app_pattern(pattern);
+                if pattern.contains('/') {
+                    pattern
+                } else {
+                    pattern.to_lowercase()
+                }
+            })
             .collect();
 
         let mut domains = Vec::with_capacity(rule.domains.len());
@@ -168,7 +175,7 @@ impl CompiledRule {
 
         let mut ips = Vec::with_capacity(rule.ips.len());
         for value in &rule.ips {
-            ips.push(parse_ip_net(value).map_err(|error| {
+            ips.push(parse_ip_matcher(value).map_err(|error| {
                 ConfigError::Validation(format!("{prefix}: ips 中的 {value:?} 无效: {error}"))
             })?);
         }
@@ -203,35 +210,48 @@ impl CompiledRule {
                 return (false, "规则限定应用，但当前连接没有可信应用身份".into());
             };
             let path = normalize_app_path(&app.path);
-            if !self
-                .apps
-                .iter()
-                .any(|pattern| wildcard_match(pattern, &path))
-            {
+            let filename = path.rsplit('/').next().unwrap_or_default().to_lowercase();
+            if !self.apps.iter().any(|pattern| {
+                let value = if pattern.contains('/') {
+                    &path
+                } else {
+                    &filename
+                };
+                wildcard_match(pattern, value)
+            }) {
                 return (false, format!("应用不匹配: {}", app.path.display()));
             }
         }
 
-        if !self.domains.is_empty() {
-            let Some(host) = context.host else {
-                return (false, "规则限定域名，但目标不是域名".into());
-            };
-            let host = host.to_lowercase();
-            if !self
-                .domains
-                .iter()
-                .any(|pattern| wildcard_match(pattern, &host))
-            {
-                return (false, format!("域名不匹配: {host}"));
-            }
-        }
-
-        if !self.ips.is_empty() {
-            let Some(ip) = context.ip else {
-                return (false, "规则限定 IP，但目标没有 IP 地址".into());
-            };
-            if !self.ips.iter().any(|net| net.contains(&ip)) {
-                return (false, format!("IP 不匹配: {ip}"));
+        // 域名和 IP 同属目标主机条件。直接使用调用方提供的目标，不额外解析 DNS。
+        if !self.domains.is_empty() || !self.ips.is_empty() {
+            let host = context
+                .host
+                .filter(|_| !self.domains.is_empty())
+                .map(str::to_lowercase);
+            let domain_hit = host.as_ref().is_some_and(|h| {
+                self.domains
+                    .iter()
+                    .any(|pattern| wildcard_match(pattern, h))
+            });
+            let ip_hit = context
+                .ip
+                .is_some_and(|ip| self.ips.iter().any(|net| net.contains(ip)));
+            if !domain_hit && !ip_hit {
+                let detail = if self.ips.is_empty() {
+                    match host {
+                        Some(h) => format!("域名不匹配: {h}"),
+                        None => "规则限定域名，但目标不是域名".into(),
+                    }
+                } else if self.domains.is_empty() {
+                    match context.ip {
+                        Some(ip) => format!("IP 不匹配: {ip}"),
+                        None => "规则限定 IP，但目标没有 IP 地址".into(),
+                    }
+                } else {
+                    "目标主机不匹配".into()
+                };
+                return (false, detail);
             }
         }
 
@@ -292,6 +312,77 @@ fn normalize_domain_pattern(raw: &str) -> Result<String, String> {
     Ok(pattern.to_lowercase())
 }
 
+#[derive(Debug, Clone)]
+enum IpMatcher {
+    Network(IpNet),
+    Range(std::ops::RangeInclusive<IpAddr>),
+}
+
+impl IpMatcher {
+    fn contains(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Network(net) => net.contains(&ip),
+            Self::Range(range) => range.contains(&ip),
+        }
+    }
+}
+
+fn parse_ip_matcher(raw: &str) -> Result<IpMatcher, String> {
+    if let Some((left, right)) = raw.split_once('-') {
+        let start = left
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| "IP 范围起点无效")?;
+        let end = right
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| "IP 范围终点无效")?;
+        if start.is_ipv4() != end.is_ipv4() {
+            return Err("IP 范围两端必须使用相同的地址类型".into());
+        }
+        if start > end {
+            return Err("IP 范围起点大于终点".into());
+        }
+        return Ok(IpMatcher::Range(start..=end));
+    }
+    parse_ip_net(raw).map(IpMatcher::Network)
+}
+
+/// 规则编辑器将统一目标栏拆成原有的域名和 IP 列表。
+pub fn split_targets(raw: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut domains = Vec::new();
+    let mut ips = Vec::new();
+    if raw.trim().is_empty() {
+        return Ok((domains, ips));
+    }
+    for value in raw.split([';', ',']).map(str::trim) {
+        if value.is_empty() {
+            return Err("目标主机包含空项".into());
+        }
+        // 连字符也可出现在域名中。不能把拼错的数字地址静默当作域名。
+        let looks_like_ip = |s: &str| {
+            let s = s.trim();
+            s.contains(':')
+                || (s.contains('.') && s.bytes().all(|b| b == b'.' || b.is_ascii_digit()))
+        };
+        if value.contains('/')
+            || looks_like_ip(value)
+            || value.split_once('-').is_some_and(|(a, b)| {
+                a.trim().parse::<IpAddr>().is_ok()
+                    || b.trim().parse::<IpAddr>().is_ok()
+                    || (looks_like_ip(a) && looks_like_ip(b))
+            })
+        {
+            parse_ip_matcher(value).map_err(|e| format!("目标地址 {value} 无效，{e}"))?;
+            ips.push(value.to_owned());
+        } else {
+            normalize_domain_pattern(value).map_err(|e| format!("目标主机 {value} 无效，{e}"))?;
+            domains.push(value.to_owned());
+        }
+    }
+    Ok((domains, ips))
+}
+
 fn parse_ip_net(raw: &str) -> Result<IpNet, String> {
     let value = raw.trim();
     if let Ok(net) = value.parse::<IpNet>() {
@@ -306,7 +397,7 @@ fn parse_ip_net(raw: &str) -> Result<IpNet, String> {
 
 fn parse_ports(raw: &str) -> Result<Vec<PortRange>, String> {
     let mut ranges = Vec::new();
-    for part in raw.split(',') {
+    for part in raw.split([';', ',']) {
         let part = part.trim();
         if part.is_empty() {
             return Err("包含空项".into());
@@ -404,6 +495,184 @@ username = "alice"
             host,
             ip,
             port,
+        }
+    }
+
+    #[test]
+    fn mixed_host_conditions_keep_app_and_port_constraints() {
+        let engine = compile(&base(
+            r#"
+[[rules]]
+name="browser"
+action="block"
+apps=["msedge.exe", "chrome*.exe"]
+domains=["*.example.org"]
+ips=["10.0.0.0/8", "192.168.1.1-192.168.1.255"]
+ports=["80;443,8000-8080"]
+"#,
+        ));
+        let check = |path: &str, host: &str, port| {
+            let target = Target::parse(host, port).unwrap();
+            let app = AppIdentity::new(path);
+            engine
+                .decide(&MatchContext::for_target(&target, Some(&app)))
+                .action
+        };
+        assert_eq!(
+            check(r"C:\Apps\MSEdge.exe", "one.example.org", 443),
+            Action::Block
+        );
+        assert_eq!(check("chrome-beta.exe", "10.1.2.3", 80), Action::Block);
+        assert_eq!(
+            check("D:/browser/Chrome.exe", "192.168.1.255", 8080),
+            Action::Block
+        );
+        assert_eq!(check("msedge.exe", "one.example.org", 8081), Action::Direct);
+        assert_eq!(check("other.exe", "10.1.2.3", 80), Action::Direct);
+        assert_eq!(check("msedge.exe", "192.168.2.1", 80), Action::Direct);
+        assert_eq!(
+            engine
+                .decide(&ctx(Some("one.example.org"), None, 443))
+                .action,
+            Action::Direct
+        );
+        let app = AppIdentity::new("msedge.exe");
+        let mut both = ctx(
+            Some("unmatched.org"),
+            Some("10.0.0.1".parse().unwrap()),
+            443,
+        );
+        both.app = Some(&app);
+        assert!(engine.explain(&both)[0].matched);
+    }
+
+    #[test]
+    fn browser_proxy_respects_direct_exceptions_and_fallback() {
+        let engine = compile(&base(
+            r#"
+[[rules]]
+name = "intranet"
+action = "direct"
+domains = ["*.internal.example"]
+ips = ["192.168.0.0/16"]
+[[rules]]
+name = "browser"
+action = "proxy"
+server = "node"
+apps = ["msedge.exe"]
+"#,
+        ));
+        let app = AppIdentity::new(r"C:\Program Files\Browser\msedge.exe");
+        for (host, identity, action, rule) in [
+            (
+                "wiki.internal.example",
+                Some(&app),
+                Action::Direct,
+                Some("intranet"),
+            ),
+            ("192.168.10.9", Some(&app), Action::Direct, Some("intranet")),
+            ("example.org", Some(&app), Action::Proxy, Some("browser")),
+            ("example.org", None, Action::Direct, None),
+        ] {
+            let target = Target::parse(host, 443).unwrap();
+            let decision = engine.decide(&MatchContext::for_target(&target, identity));
+            assert_eq!(decision.action, action);
+            assert_eq!(decision.rule_name.as_deref(), rule);
+            assert_eq!(
+                decision.server.as_deref(),
+                (action == Action::Proxy).then_some("node")
+            );
+        }
+    }
+
+    #[test]
+    fn path_patterns_still_require_matching_directory() {
+        let engine = compile(&base(
+            r#"
+[[rules]]
+name="path"
+action="block"
+apps=["C:/Apps/*.exe"]
+"#,
+        ));
+        for (path, matched) in [
+            (r"C:\Apps\demo.exe", true),
+            ("D:/Apps/demo.exe", false),
+            ("demo.exe", false),
+        ] {
+            let app = AppIdentity::new(path);
+            let mut context = ctx(Some("site.test"), None, 80);
+            context.app = Some(&app);
+            assert_eq!(engine.explain(&context)[0].matched, matched);
+        }
+    }
+
+    #[test]
+    fn ranges_are_inclusive_and_never_cross_address_families() {
+        let engine = compile(&base(
+            r#"
+[[rules]]
+name="ranges"
+action="block"
+ips=["192.168.1.1 - 192.168.1.255","2001:db8::1-2001:db8::f"]
+"#,
+        ));
+        for ip in [
+            "192.168.1.1",
+            "192.168.1.150",
+            "192.168.1.255",
+            "2001:db8::1",
+            "2001:db8::f",
+        ] {
+            assert!(engine.explain(&ctx(None, Some(ip.parse().unwrap()), 443))[0].matched);
+        }
+        for ip in ["192.168.1.0", "192.168.2.0", "2001:db8::10"] {
+            assert!(!engine.explain(&ctx(None, Some(ip.parse().unwrap()), 443))[0].matched);
+        }
+        assert_eq!(
+            engine.explain(&ctx(Some("example.org"), None, 80))[0].detail,
+            "规则限定 IP，但目标没有 IP 地址"
+        );
+        for range in [
+            "192.168.1.1-::1",
+            "::2-::1",
+            "10.1.1.2-10.1.1.1",
+            "10.2.3.4-",
+            "-192.168.0.1",
+            "1.2.3.4-bad",
+        ] {
+            let mut config = ClientConfig::parse_str(&base("")).unwrap();
+            config.rules = crate::profile::Profile::blank("test".into())
+                .config()
+                .rules
+                .clone();
+            config.rules[0].ips = vec![range.into()];
+            assert!(Engine::compile(&config).is_err(), "{range}");
+            assert!(split_targets(range).is_err(), "{range}");
+        }
+    }
+
+    #[test]
+    fn unified_targets_split_without_confusing_hyphenated_domains() {
+        let (domains,ips)=split_targets("localhost; api-gw.example.com, *.test; ::1;10.0.0.0/8, 192.168.0.1-192.168.0.2;127.0.0.1").unwrap();
+        assert_eq!(domains, ["localhost", "api-gw.example.com", "*.test"]);
+        assert_eq!(
+            ips,
+            ["::1", "10.0.0.0/8", "192.168.0.1-192.168.0.2", "127.0.0.1"]
+        );
+        assert_eq!(split_targets("  ").unwrap(), (vec![], vec![]));
+        for value in [
+            "a;;b",
+            "abc..test",
+            "300.0.0.1",
+            "10.0.0.0/33",
+            "bad:80",
+            "http://example.com",
+        ] {
+            assert!(split_targets(value).is_err(), "{value}");
+        }
+        for value in ["1;0", "443;65536", "80;;81", "100-99"] {
+            assert!(parse_ports(value).is_err());
         }
     }
 

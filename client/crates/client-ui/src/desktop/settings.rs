@@ -1,5 +1,8 @@
 use super::*;
-use client_core::{profile::Shortcut, Engine, MatchContext, Target};
+use client_core::{
+    profile::Shortcut, rules::split_targets, Action, AppIdentity, ClientConfig, Engine,
+    MatchContext, RuleConfig, Target,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Setting {
@@ -7,6 +10,11 @@ pub(super) enum Setting {
     Port,
     Timeout,
     Target,
+    TestApp,
+    RuleName,
+    RuleApps,
+    RuleTargets,
+    RulePorts,
     Label,
     Path,
     Name,
@@ -21,12 +29,31 @@ impl Setting {
             Self::Port => "端口",
             Self::Timeout => "超时（秒）",
             Self::Target => "目标及端口",
+            Self::TestApp => "测试程序",
+            Self::RuleName => "规则名称",
+            Self::RuleApps => "应用程序",
+            Self::RuleTargets => "目标主机",
+            Self::RulePorts => "目标端口",
             Self::Label => "应用名称",
             Self::Path => "程序路径",
             Self::Name => "配置名称",
             Self::Pin => "管理员密码",
             Self::Repeat => "确认密码",
         }
+    }
+}
+
+pub(super) struct RuleEditor {
+    pub index: Option<usize>,
+    pub action: Action,
+    pub server: Option<String>,
+}
+
+pub(super) fn action_label(action: Action, server: Option<&str>) -> String {
+    match action {
+        Action::Direct => "直连".into(),
+        Action::Proxy => format!("代理 · {}", server.unwrap_or("未选择")),
+        Action::Block => "阻断".into(),
     }
 }
 
@@ -37,6 +64,8 @@ pub(super) struct Draft {
     pub encrypted: bool,
     pub lock: bool,
     pub diagnosis: String,
+    pub editor: Option<RuleEditor>,
+    pub deleting: Option<usize>,
 }
 
 impl Draft {
@@ -50,6 +79,110 @@ impl Draft {
         draft.fields[Setting::Target as usize] = "example.com:443".into();
         draft.server(p, 0);
         draft
+    }
+
+    fn open_rule(&mut self, config: &ClientConfig, index: Option<usize>) {
+        let rule = index.and_then(|i| config.rules.get(i));
+        self.deleting = None;
+        self.fields[Setting::RuleName as usize] = rule.map(|r| r.name.clone()).unwrap_or_default();
+        self.fields[Setting::RuleApps as usize] =
+            rule.map(|r| r.apps.join("; ")).unwrap_or_default();
+        self.fields[Setting::RuleTargets as usize] = rule
+            .map(|r| {
+                r.domains
+                    .iter()
+                    .chain(&r.ips)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default();
+        self.fields[Setting::RulePorts as usize] =
+            rule.map(|r| r.ports.join("; ")).unwrap_or_default();
+        let (action, server) = match rule {
+            Some(r) => (r.action, r.server.clone()),
+            None => {
+                let server = config
+                    .default_server
+                    .clone()
+                    .or_else(|| config.servers.first().map(|s| s.name.clone()));
+                (
+                    if server.is_some() {
+                        Action::Proxy
+                    } else {
+                        Action::Direct
+                    },
+                    server,
+                )
+            }
+        };
+        self.editor = Some(RuleEditor {
+            index,
+            action,
+            server,
+        });
+    }
+
+    fn apply_rule(&self, config: &mut ClientConfig) -> Result<(), String> {
+        let form = self.editor.as_ref().ok_or("请先选择规则。")?;
+        let name = self.get(Setting::RuleName).trim();
+        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            return Err("请填写规则名称，最多 128 字节。".into());
+        }
+        if name.eq_ignore_ascii_case("Default")
+            || name == "默认规则"
+            || config
+                .rules
+                .iter()
+                .enumerate()
+                .any(|(i, r)| Some(i) != form.index && r.name.trim().eq_ignore_ascii_case(name))
+        {
+            return Err("规则名称已使用，请换一个名称。".into());
+        }
+        let (domains, ips) = split_targets(self.get(Setting::RuleTargets))?;
+        let apps = self.get(Setting::RuleApps).trim();
+        let ports = self.get(Setting::RulePorts).trim();
+        let apps: Vec<String> = if apps.is_empty() {
+            vec![]
+        } else {
+            apps.split(';').map(|a| a.trim().to_owned()).collect()
+        };
+        if apps.iter().any(String::is_empty) {
+            return Err("程序列表包含空项，请检查分号。".into());
+        }
+        let enabled = form
+            .index
+            .and_then(|i| config.rules.get(i))
+            .is_none_or(|r| r.enabled);
+        let rule = RuleConfig {
+            name: name.into(),
+            enabled,
+            action: form.action,
+            server: form.server.clone(),
+            apps,
+            domains,
+            ips,
+            ports: if ports.is_empty() {
+                vec![]
+            } else {
+                ports
+                    .split([';', ','])
+                    .map(|s| s.trim().to_owned())
+                    .collect()
+            },
+        };
+        if let Some(i) = form.index {
+            *config
+                .rules
+                .get_mut(i)
+                .ok_or("找不到这条规则，请返回列表。")? = rule;
+        } else {
+            config.rules.push(rule);
+        }
+        Engine::compile(config).map_err(|_| {
+            "请检查端口和所选服务器。端口范围为 1–65535，可填写 80; 443; 8000-8080。".to_owned()
+        })?;
+        Ok(())
     }
 
     fn server(&mut self, p: &Profile, index: usize) {
@@ -73,6 +206,12 @@ pub(super) enum Edit {
     Server(usize),
     Save,
     Rule(usize),
+    OpenRule(Option<usize>),
+    CancelRule,
+    SaveRule,
+    Route(Action, Option<usize>),
+    AskDelete(Option<usize>),
+    DeleteRule(usize),
     Move(usize, usize),
     Explain,
     ToggleApp(usize),
@@ -99,6 +238,27 @@ impl Desktop {
         let draft = &mut self.draft;
         match edit {
             Edit::Server(i) => return draft.server(p, i),
+            Edit::OpenRule(index) => {
+                draft.open_rule(p.config(), index);
+                return;
+            }
+            Edit::CancelRule => {
+                draft.editor = None;
+                return;
+            }
+            Edit::AskDelete(index) => {
+                draft.deleting = index;
+                return;
+            }
+            Edit::Route(action, index) if draft.editor.is_some() => {
+                if let Some(form) = draft.editor.as_mut() {
+                    form.action = action;
+                    form.server = index
+                        .and_then(|i| p.config().servers.get(i))
+                        .map(|s| s.name.clone());
+                }
+                return;
+            }
             Edit::Explain => {
                 let Ok(target) = Target::parse_authority(draft.get(Setting::Target).trim()) else {
                     draft.diagnosis = "请填写域名或 IP 和端口，例如 example.com:443。".into();
@@ -108,15 +268,23 @@ impl Desktop {
                     self.message = "规则无效。".into();
                     return;
                 };
-                let traces = engine.explain(&MatchContext::for_target(&target, None));
+                let path = draft.get(Setting::TestApp).trim();
+                let app = (!path.is_empty()).then(|| AppIdentity::new(path));
+                let traces = engine.explain(&MatchContext::for_target(&target, app.as_ref()));
                 draft.diagnosis = match traces.iter().position(|t| t.matched) {
-                    Some(i) => format!(
-                        "第 {} 条 · {}   →   {}",
-                        i + 1,
-                        traces[i].name,
-                        p.config().rules[i].action
+                    Some(i) => {
+                        let r = &p.config().rules[i];
+                        format!(
+                            "命中第 {} 条 · {}   →   {}",
+                            i + 1,
+                            r.name,
+                            action_label(r.action, r.server.as_deref())
+                        )
+                    }
+                    None => format!(
+                        "命中默认规则   →   {}",
+                        action_label(engine.default_action(), engine.default_server())
                     ),
-                    None => format!("未命中规则   →   默认 {}", engine.default_action()),
                 };
                 return;
             }
@@ -172,6 +340,25 @@ impl Desktop {
                     }
                 }
             }
+            Edit::SaveRule => {
+                if let Err(reason) = draft.apply_rule(&mut config) {
+                    self.message = reason;
+                    return;
+                }
+            }
+            Edit::Route(action, index) => {
+                config.default_action = action;
+                config.default_server = index
+                    .and_then(|i| config.servers.get(i))
+                    .map(|s| s.name.clone());
+                if Engine::compile(&config).is_err() {
+                    self.message = "默认规则无效，请检查所选服务器。".into();
+                    return;
+                }
+            }
+            Edit::DeleteRule(i) if draft.deleting == Some(i) && i < config.rules.len() => {
+                config.rules.remove(i);
+            }
             Edit::Rule(i) => {
                 if let Some(rule) = config.rules.get_mut(i) {
                     rule.enabled = !rule.enabled
@@ -215,6 +402,8 @@ impl Desktop {
                     draft.fields[Setting::Path as usize].clear();
                 }
                 draft.diagnosis.clear();
+                draft.deleting = None;
+                draft.editor = None;
                 if changed_endpoint {
                     self.password.clear();
                     self.remember = false;

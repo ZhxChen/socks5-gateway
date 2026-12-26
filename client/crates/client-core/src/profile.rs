@@ -1,7 +1,7 @@
 //! s5profile-v1. The deployment key lets a distributed client open managed
 //! packages offline. It does not establish a security boundary against someone
 //! controlling that client. The admin password gates editing, not proxy use.
-use crate::{Action, AgentConfig, ClientConfig, Engine, ServerConfig};
+use crate::{Action, AgentConfig, ClientConfig, Engine, RuleConfig, ServerConfig};
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, OsRng, Payload},
     Aes256Gcm, KeyInit,
@@ -118,7 +118,16 @@ impl Profile {
             default_action: Action::Proxy,
             default_server: Some(server.name.clone()),
             servers: vec![server],
-            rules: vec![],
+            rules: vec![RuleConfig {
+                name: "Localhost".into(),
+                enabled: true,
+                action: Action::Direct,
+                server: None,
+                apps: vec![],
+                domains: vec!["localhost".into()],
+                ips: vec!["127.0.0.1".into(), "::1".into()],
+                ports: vec![],
+            }],
         };
         Self::new(name, config, vec![])
     }
@@ -356,7 +365,21 @@ mod tests {
         assert_eq!(server.username, "user");
         assert!(server.credential_target.is_none() && config.agent.local_auth_token.is_none());
         assert!(!p.encrypted() && !p.lock_connections_view);
-        assert!(p.apps().is_empty() && config.rules.is_empty());
+        assert!(p.apps().is_empty());
+        assert_eq!(config.rules.len(), 1);
+        assert_eq!(config.rules[0].name, "Localhost");
+        for host in ["localhost", "127.0.0.1", "::1", "example.com"] {
+            let target = crate::Target::parse(host, 443).unwrap();
+            let decision = engine.decide(&crate::MatchContext::for_target(&target, None));
+            assert_eq!(
+                decision.action,
+                if host == "example.com" {
+                    Action::Proxy
+                } else {
+                    Action::Direct
+                }
+            );
+        }
         let copy = Profile::decode(&p.encode(&KEY).unwrap(), "", &KEY).unwrap();
         assert_eq!(copy.id, p.id);
         assert_eq!(copy.name, "新建配置");

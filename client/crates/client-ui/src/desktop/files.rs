@@ -109,6 +109,32 @@ impl Desktop {
                     if app.profile.as_ref().is_some_and(|p| !p.encrypted()) {
                         app.launch(path, cx);
                     }
+                } else if app.page == Some(SETTINGS[1]) && app.draft.editor.is_some() {
+                    let Some(name) = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.contains([';', '*', '?']))
+                    else {
+                        app.message = "程序文件名无效或包含分隔符。".into();
+                        return;
+                    };
+                    let field = &mut app.draft.fields[Setting::RuleApps as usize];
+                    if !field
+                        .split(';')
+                        .any(|s| s.trim().eq_ignore_ascii_case(name))
+                    {
+                        let current = field.trim_end().trim_end_matches(';');
+                        let joined = if current.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{current}; {name}")
+                        };
+                        if joined.len() > 4096 {
+                            app.message = "程序列表过长，请另建一条规则。".into();
+                            return;
+                        }
+                        *field = joined;
+                    }
                 } else if app.page == Some(SETTINGS[2]) {
                     let label = &mut app.draft.fields[Setting::Label as usize];
                     if label.trim().is_empty() {
