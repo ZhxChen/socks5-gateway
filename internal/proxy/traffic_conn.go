@@ -11,155 +11,54 @@ import (
 // TrafficConn 包装 net.Conn 以跟踪流量
 type TrafficConn struct {
 	net.Conn
-	userID         int64
-	sessionID      string
-	trafficMgr     *traffic.TrafficManager
-	sessionManager *session.SessionManager
-	idleTimeout    time.Duration
-	bufferedReader *bufferedConnReader
-	bufferedWriter *bufferedConnWriter
+	userID      int64
+	session     *session.Session
+	trafficMgr  *traffic.TrafficManager
+	idleTimeout time.Duration
 }
 
-// NewTrafficConn 创建流量跟踪连接
 func NewTrafficConn(conn net.Conn, userID int64, sessionID string, trafficMgr *traffic.TrafficManager, sessionManager *session.SessionManager, idleTimeout time.Duration) *TrafficConn {
-	tc := &TrafficConn{
-		Conn:           conn,
-		userID:         userID,
-		sessionID:      sessionID,
-		trafficMgr:     trafficMgr,
-		sessionManager: sessionManager,
-		idleTimeout:    idleTimeout,
+	tc := &TrafficConn{Conn: conn, userID: userID, trafficMgr: trafficMgr, idleTimeout: idleTimeout}
+	// 固定到当前会话，踢线后旧连接的尾包不能记入同 ID 的新会话。
+	if sessionManager != nil && sessionID != "" {
+		tc.session = sessionManager.GetSession(sessionID)
 	}
 	tc.refreshDeadline()
 	return tc
 }
 
-// Read 实现 net.Conn.Read，记录入站流量
-func (c *TrafficConn) Read(b []byte) (n int, err error) {
-	if c.bufferedReader == nil {
-		c.bufferedReader = &bufferedConnReader{
-			conn:           c.Conn,
-			userID:         c.userID,
-			sessionID:      c.sessionID,
-			trafficMgr:     c.trafficMgr,
-			sessionManager: c.sessionManager,
-			idleTimeout:    c.idleTimeout,
-		}
-	}
-	return c.bufferedReader.Read(b)
-}
-
-// Write 实现 net.Conn.Write，记录出站流量
-func (c *TrafficConn) Write(b []byte) (n int, err error) {
-	if c.bufferedWriter == nil {
-		c.bufferedWriter = &bufferedConnWriter{
-			conn:           c.Conn,
-			userID:         c.userID,
-			sessionID:      c.sessionID,
-			trafficMgr:     c.trafficMgr,
-			sessionManager: c.sessionManager,
-			idleTimeout:    c.idleTimeout,
-		}
-	}
-	return c.bufferedWriter.Write(b)
-}
-
 func (c *TrafficConn) refreshDeadline() {
-	if c.idleTimeout <= 0 {
-		return
+	if c.idleTimeout > 0 {
+		_ = c.Conn.SetDeadline(time.Now().Add(c.idleTimeout))
 	}
-	_ = c.Conn.SetDeadline(time.Now().Add(c.idleTimeout))
 }
 
-// bufferedConnReader 缓冲读取器，用于跟踪入站流量
-type bufferedConnReader struct {
-	conn           net.Conn
-	userID         int64
-	sessionID      string
-	trafficMgr     *traffic.TrafficManager
-	sessionManager *session.SessionManager
-	idleTimeout    time.Duration
-}
-
-func (r *bufferedConnReader) Read(b []byte) (n int, err error) {
-	n, err = r.conn.Read(b)
+func (c *TrafficConn) Read(b []byte) (n int, err error) {
+	n, err = c.Conn.Read(b)
 	if n > 0 {
-		if r.idleTimeout > 0 {
-			_ = r.conn.SetDeadline(time.Now().Add(r.idleTimeout))
+		c.refreshDeadline()
+		if c.trafficMgr != nil {
+			c.trafficMgr.RecordInbound(c.userID, int64(n))
 		}
-		// 记录到流量管理器
-		if r.trafficMgr != nil {
-			r.trafficMgr.RecordInbound(r.userID, int64(n))
-		}
-		// 同时记录到会话
-		if r.sessionManager != nil && r.sessionID != "" {
-			if sess := r.sessionManager.GetSession(r.sessionID); sess != nil {
-				sess.AddTraffic(int64(n), 0) // inbound, outbound
-			}
+		if c.session != nil {
+			c.session.AddTraffic(int64(n), 0)
 		}
 	}
 	return
 }
 
-// bufferedConnWriter 缓冲写入器，用于跟踪出站流量
-
-type bufferedConnWriter struct {
-	conn           net.Conn
-	userID         int64
-	sessionID      string
-	trafficMgr     *traffic.TrafficManager
-	sessionManager *session.SessionManager
-	idleTimeout    time.Duration
-}
-
-func (w *bufferedConnWriter) Write(b []byte) (n int, err error) {
-	n, err = w.conn.Write(b)
+func (c *TrafficConn) Write(b []byte) (n int, err error) {
+	n, err = c.Conn.Write(b)
 	if n > 0 {
-		if w.idleTimeout > 0 {
-			_ = w.conn.SetDeadline(time.Now().Add(w.idleTimeout))
+		c.refreshDeadline()
+		if c.trafficMgr != nil {
+			c.trafficMgr.RecordOutbound(c.userID, int64(n))
 		}
-		// 记录到流量管理器
-		if w.trafficMgr != nil {
-			w.trafficMgr.RecordOutbound(w.userID, int64(n))
-		}
-		// 同时记录到会话
-		if w.sessionManager != nil && w.sessionID != "" {
-			if sess := w.sessionManager.GetSession(w.sessionID); sess != nil {
-				sess.AddTraffic(0, int64(n)) // inbound, outbound
-			}
+		if c.session != nil {
+			c.session.AddTraffic(0, int64(n))
 		}
 	}
 	return
-}
-
-// Close 实现 net.Conn.Close
-func (c *TrafficConn) Close() error {
-	return c.Conn.Close()
-}
-
-// LocalAddr 实现 net.Conn.LocalAddr
-func (c *TrafficConn) LocalAddr() net.Addr {
-	return c.Conn.LocalAddr()
-}
-
-// RemoteAddr 实现 net.Conn.RemoteAddr
-func (c *TrafficConn) RemoteAddr() net.Addr {
-	return c.Conn.RemoteAddr()
-}
-
-// SetDeadline 实现 net.Conn.SetDeadline
-func (c *TrafficConn) SetDeadline(t time.Time) error {
-	return c.Conn.SetDeadline(t)
-}
-
-// SetReadDeadline 实现 net.Conn.SetReadDeadline
-func (c *TrafficConn) SetReadDeadline(t time.Time) error {
-	return c.Conn.SetReadDeadline(t)
-}
-
-// SetWriteDeadline 实现 net.Conn.SetWriteDeadline
-func (c *TrafficConn) SetWriteDeadline(t time.Time) error {
-	return c.Conn.SetWriteDeadline(t)
 }
 
 // WrapConn 包装现有连接为流量跟踪连接

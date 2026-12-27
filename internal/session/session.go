@@ -22,8 +22,9 @@ type Session struct {
 	LastSeen        time.Time
 	UploadBytes     int64
 	DownloadBytes   int64
-	ConnectionCount int64 // 累计连接数
-	ActiveConns     int64 // 当前活跃连接数
+	ConnectionCount int64                    // 累计连接数
+	ActiveConns     int64                    // 当前活跃连接数
+	connections     map[*Connection]struct{} // 由 SessionManager.mu 保护
 	mu              sync.RWMutex
 }
 
@@ -36,8 +37,8 @@ func (s *Session) UpdateLastSeen() {
 func (s *Session) AddTraffic(inbound, outbound int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.UploadBytes += inbound
-	s.DownloadBytes += outbound
+	s.DownloadBytes += inbound
+	s.UploadBytes += outbound
 	s.LastSeen = time.Now()
 }
 
@@ -133,13 +134,78 @@ func (sm *SessionManager) GetOrCreateSession(userID int64, username, note, remot
 	return sess
 }
 
-// IncrementConns 增加活跃连接数（每个 TCP 连接开始时调用）
+// Connection 把一次 CONNECT 的两端和正在进行的拨号绑定到具体会话实例。
+type Connection struct {
+	session *Session
+	client  net.Conn
+	target  net.Conn
+	cancel  context.CancelFunc
+}
+
+func (c *Connection) close() {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	_ = c.client.Close()
+	if c.target != nil {
+		_ = c.target.Close()
+	}
+}
+
+func (sm *SessionManager) RegisterConn(sess *Session, client net.Conn, cancel context.CancelFunc) *Connection {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.sessions[sess.ID] != sess {
+		return nil
+	}
+	c := &Connection{session: sess, client: client, cancel: cancel}
+	if sess.connections == nil {
+		sess.connections = make(map[*Connection]struct{})
+	}
+	sess.connections[c] = struct{}{}
+	sm.incrementLocked(sess)
+	return c
+}
+
+func (sm *SessionManager) AttachTarget(c *Connection, target net.Conn) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.sessions[c.session.ID] != c.session {
+		return false
+	}
+	if _, ok := c.session.connections[c]; !ok {
+		return false
+	}
+	c.target = target
+	return true
+}
+
+func (sm *SessionManager) UnregisterConn(c *Connection) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sess := c.session
+	if sm.sessions[sess.ID] != sess {
+		return
+	}
+	if _, ok := sess.connections[c]; !ok {
+		return
+	}
+	delete(sess.connections, c)
+	sm.decrementLocked(sess)
+}
+
 func (sm *SessionManager) IncrementConns(sessionID string) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	sess, ok := sm.sessions[sessionID]
-	if !ok {
-		return
+	if sess := sm.sessions[sessionID]; sess != nil {
+		sm.incrementLocked(sess)
+	}
+}
+
+func (sm *SessionManager) incrementLocked(sess *Session) {
+	if timer := sm.pendingClose[sess.ID]; timer != nil {
+		timer.Stop()
+		delete(sm.pendingClose, sess.ID)
 	}
 	sess.mu.Lock()
 	sess.ActiveConns++
@@ -148,39 +214,41 @@ func (sm *SessionManager) IncrementConns(sessionID string) {
 	sess.mu.Unlock()
 }
 
-// DecrementConns 减少活跃连接数（每个 TCP 连接结束时调用）
-// 当 ActiveConns 降至 0 时，启动 30 秒延迟释放计时器
 func (sm *SessionManager) DecrementConns(sessionID string) {
 	sm.mu.Lock()
-
-	sess, ok := sm.sessions[sessionID]
-	if !ok {
-		sm.mu.Unlock()
-		return
+	defer sm.mu.Unlock()
+	if sess := sm.sessions[sessionID]; sess != nil {
+		sm.decrementLocked(sess)
 	}
+}
 
+func (sm *SessionManager) decrementLocked(sess *Session) {
 	sess.mu.Lock()
-	if sess.ActiveConns > 0 {
-		sess.ActiveConns--
+	if sess.ActiveConns == 0 {
+		sess.mu.Unlock()
+		return
 	}
+	sess.ActiveConns--
 	sess.LastSeen = time.Now()
-	activeConns := sess.ActiveConns
+	active := sess.ActiveConns
 	sess.mu.Unlock()
-
-	if activeConns > 0 {
-		sm.mu.Unlock()
+	if active > 0 {
 		return
 	}
 
-	// 所有连接已断开，启动延迟释放计时器
-	sm.logger.Debug("all connections closed, starting close timer",
-		"session_id", sessionID, "delay", "30s")
-
-	timer := time.AfterFunc(30*time.Second, func() {
-		sm.removeAndPersist(sessionID)
+	// 复用或同 ID 重建后，已经开始执行的旧计时器不能移除新连接。
+	var timer *time.Timer
+	timer = time.AfterFunc(30*time.Second, func() {
+		sm.mu.Lock()
+		if sm.pendingClose[sess.ID] != timer || sm.sessions[sess.ID] != sess {
+			sm.mu.Unlock()
+			return
+		}
+		history := sm.removeSessionLocked(sess.ID, time.Now())
+		sm.mu.Unlock()
+		sm.appendHistory(history)
 	})
-	sm.pendingClose[sessionID] = timer
-	sm.mu.Unlock()
+	sm.pendingClose[sess.ID] = timer
 }
 
 // IsUserBoundToOtherIP 检查用户是否已绑定到其他 IP
@@ -203,35 +271,26 @@ func (sm *SessionManager) IsUserBoundToOtherIP(userID int64, remoteIP string) (b
 	return false, ""
 }
 
-// ForceKickUser 强制踢下线：立即移除用户所有活跃会话并持久化
+// ForceKickUser 在锁内摘除会话，锁外关闭两端，避免 Close 阻塞会话管理。
 func (sm *SessionManager) ForceKickUser(userID int64) int {
 	sm.mu.Lock()
-	sessionIDs, ok := sm.userIDs[userID]
-	if !ok {
-		sm.mu.Unlock()
-		return 0
-	}
-	// 复制 ID 列表后再操作
-	ids := make([]string, 0, len(sessionIDs))
-	for sid := range sessionIDs {
-		ids = append(ids, sid)
+	var conns []*Connection
+	var history []*store.Session
+	now := time.Now()
+	for sid := range sm.userIDs[userID] {
+		for c := range sm.sessions[sid].connections {
+			conns = append(conns, c)
+		}
+		history = append(history, sm.removeSessionLocked(sid, now))
 	}
 	sm.mu.Unlock()
-
-	count := 0
-	for _, sid := range ids {
-		// 取消延迟关闭计时器
-		sm.mu.Lock()
-		if timer, ok := sm.pendingClose[sid]; ok {
-			timer.Stop()
-			delete(sm.pendingClose, sid)
-		}
-		sm.mu.Unlock()
-		sm.removeAndPersist(sid)
-		count++
+	for _, c := range conns {
+		c.close()
 	}
-	sm.logger.Info("force kicked user sessions", "user_id", userID, "session_count", count)
-	return count
+	for _, row := range history {
+		sm.appendHistory(row)
+	}
+	return len(history)
 }
 
 // removeAndPersist 从内存中移除会话并写入近期历史
@@ -315,7 +374,16 @@ func (sm *SessionManager) GetAllSessions() []*Session {
 	defer sm.mu.RUnlock()
 	sessions := make([]*Session, 0, len(sm.sessions))
 	for _, s := range sm.sessions {
-		sessions = append(sessions, s)
+		s.mu.RLock()
+		if s.ActiveConns > 0 {
+			sessions = append(sessions, &Session{
+				ID: s.ID, UserID: s.UserID, Username: s.Username, Note: s.Note,
+				RemoteAddr: s.RemoteAddr, StartedAt: s.StartedAt, LastSeen: s.LastSeen,
+				UploadBytes: s.UploadBytes, DownloadBytes: s.DownloadBytes,
+				ConnectionCount: s.ConnectionCount, ActiveConns: s.ActiveConns,
+			})
+		}
+		s.mu.RUnlock()
 	}
 	return sessions
 }
@@ -330,55 +398,39 @@ func (sm *SessionManager) GetHistorySessions() []*store.Session {
 	return result
 }
 
-// GetSessionCount 获取活跃会话数量
+// GetSessionCount 与 GetUserCount 排除只为 IP 绑定保留的会话。
 func (sm *SessionManager) GetSessionCount() int {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	return len(sm.sessions)
+	n := 0
+	for _, u := range sm.GetOnlineUsers() {
+		n += u.SessionCount
+	}
+	return n
 }
 
-// GetUserCount 获取在线用户数量
-func (sm *SessionManager) GetUserCount() int {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	return len(sm.userIDs)
-}
+func (sm *SessionManager) GetUserCount() int { return len(sm.GetOnlineUsers()) }
 
-// GetOnlineUsers 获取在线用户摘要信息
 func (sm *SessionManager) GetOnlineUsers() map[int64]*UserSessionInfo {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	users := make(map[int64]*UserSessionInfo)
-	for userID, sessionIDs := range sm.userIDs {
-		var username string
-		var sessionCount int
-		var firstSeen *time.Time
-		var lastSeen *time.Time
-
-		for sid := range sessionIDs {
-			if sess, exists := sm.sessions[sid]; exists {
-				sessionCount++
-				if firstSeen == nil || sess.StartedAt.Before(*firstSeen) {
-					t := sess.StartedAt
-					firstSeen = &t
-				}
-				if lastSeen == nil || sess.LastSeen.After(*lastSeen) {
-					t := sess.LastSeen
-					lastSeen = &t
-				}
-				username = sess.Username
+	for _, sess := range sm.sessions {
+		sess.mu.RLock()
+		if sess.ActiveConns > 0 {
+			u := users[sess.UserID]
+			if u == nil {
+				u = &UserSessionInfo{UserID: sess.UserID, Username: sess.Username, Note: sess.Note, FirstSeen: sess.StartedAt}
+				users[sess.UserID] = u
+			}
+			u.SessionCount++
+			u.ActiveConns += sess.ActiveConns
+			if sess.StartedAt.Before(u.FirstSeen) {
+				u.FirstSeen = sess.StartedAt
+			}
+			if sess.LastSeen.After(u.LastSeen) {
+				u.LastSeen = sess.LastSeen
 			}
 		}
-
-		if sessionCount > 0 && firstSeen != nil && lastSeen != nil {
-			users[userID] = &UserSessionInfo{
-				UserID:       userID,
-				Username:     username,
-				SessionCount: sessionCount,
-				FirstSeen:    *firstSeen,
-				LastSeen:     *lastSeen,
-			}
-		}
+		sess.mu.RUnlock()
 	}
 	return users
 }
@@ -432,7 +484,12 @@ func (sm *SessionManager) cleanupStaleSessions() {
 func (sm *SessionManager) Close() {
 	sm.cancel()
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	var conns []*Connection
+	for _, sess := range sm.sessions {
+		for c := range sess.connections {
+			conns = append(conns, c)
+		}
+	}
 	// 取消所有待关闭计时器
 	for _, timer := range sm.pendingClose {
 		timer.Stop()
@@ -440,6 +497,10 @@ func (sm *SessionManager) Close() {
 	sm.pendingClose = make(map[string]*time.Timer)
 	sm.sessions = make(map[string]*Session)
 	sm.userIDs = make(map[int64]map[string]struct{})
+	sm.mu.Unlock()
+	for _, c := range conns {
+		c.close()
+	}
 	sm.logger.Info("session manager closed")
 }
 
@@ -455,6 +516,8 @@ func (sm *SessionManager) SetSessionTargetAddr(sessionID, targetAddr string) {}
 type UserSessionInfo struct {
 	UserID       int64
 	Username     string
+	Note         string
+	ActiveConns  int64
 	SessionCount int
 	FirstSeen    time.Time
 	LastSeen     time.Time

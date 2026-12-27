@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"time"
 
@@ -128,22 +129,23 @@ func (h *SessionHandler) handleGetTraffic(w http.ResponseWriter, r *http.Request
 			return
 		}
 
-		stats := h.trafficManager.GetUserTraffic(userID)
-		if stats == nil {
+		userStats := h.trafficManager.GetUserTraffic(userID)
+		if userStats == nil {
 			writeError(w, http.StatusNotFound, "not_found", "user traffic not found")
 			return
 		}
 
+		stats := userStats.Snapshot(time.Now())
 		writeSuccess(w, TrafficResponse{
 			UserID:        userID,
 			Username:      stats.Username,
 			Note:          stats.Note,
-			InboundBytes:  stats.GetInbound(),
-			OutboundBytes: stats.GetOutbound(),
-			TotalBytes:    stats.GetTotal(),
-			InboundRate:   stats.GetInboundRate(),
-			OutboundRate:  stats.GetOutboundRate(),
-			TotalRate:     stats.GetTotalRate(),
+			InboundBytes:  stats.InboundBytes,
+			OutboundBytes: stats.OutboundBytes,
+			TotalBytes:    stats.TotalBytes,
+			InboundRate:   stats.InboundRate,
+			OutboundRate:  stats.OutboundRate,
+			TotalRate:     stats.TotalRate,
 			StartTime:     stats.StartTime.Format("2006-01-02T15:04:05Z"),
 			LastTime:      stats.LastTime.Format("2006-01-02T15:04:05Z"),
 		})
@@ -188,63 +190,77 @@ func (h *SessionHandler) handleGetTraffic(w http.ResponseWriter, r *http.Request
 
 // handleGetSessionStats 获取会话统计
 func (h *SessionHandler) handleGetSessionStats(w http.ResponseWriter, r *http.Request) {
+	online := h.sessionManager.GetOnlineUsers()
+	count := 0
+	for _, user := range online {
+		count += user.SessionCount
+	}
 	writeSuccess(w, map[string]interface{}{
-		"total_sessions": h.sessionManager.GetSessionCount(),
-		"online_users":   h.sessionManager.GetUserCount(),
+		"total_sessions": count,
+		"online_users":   len(online),
 	})
 }
 
-// handleGetRealtimeTraffic 获取实时流量快照（含速率）
-func (h *SessionHandler) handleGetRealtimeTraffic(w http.ResponseWriter, r *http.Request) {
-	snapshot := h.trafficManager.GetSnapshot()
+type RealtimeTrafficResponse struct {
+	UserID             int64   `json:"user_id"`
+	Username           string  `json:"username"`
+	Note               string  `json:"note"`
+	ActiveConns        int64   `json:"active_conns"`
+	InboundRate        float64 `json:"inbound_rate"`
+	OutboundRate       float64 `json:"outbound_rate"`
+	TotalRate          float64 `json:"total_rate"`
+	TodayDownloadBytes int64   `json:"today_download_bytes"`
+	TodayUploadBytes   int64   `json:"today_upload_bytes"`
+	TodayTotalBytes    int64   `json:"today_total_bytes"`
+}
 
-	var userResponses []TrafficResponse
-	for userID, info := range snapshot.Users {
-		userResponses = append(userResponses, TrafficResponse{
-			UserID:        userID,
-			Username:      info.Username,
-			Note:          info.Note,
-			InboundBytes:  info.InboundBytes,
-			OutboundBytes: info.OutboundBytes,
-			TotalBytes:    info.TotalBytes,
-			InboundRate:   info.InboundRate,
-			OutboundRate:  info.OutboundRate,
-			TotalRate:     info.TotalRate,
-			StartTime:     info.StartTime.Format("2006-01-02T15:04:05Z"),
-			LastTime:      info.LastTime.Format("2006-01-02T15:04:05Z"),
+func (h *SessionHandler) handleGetRealtimeTraffic(w http.ResponseWriter, r *http.Request) {
+	date := time.Now().Format(time.DateOnly)
+	daily, err := h.trafficManager.DailyTotals(r.Context(), h.repo, date)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	// 顶部今日汇总包含已离线用户，实时列表仅按仍有连接的用户生成。
+	var today, down, up int64
+	for _, d := range daily {
+		today += d.TotalBytes
+	}
+	now := time.Now()
+	online := h.sessionManager.GetOnlineUsers()
+	users := make([]RealtimeTrafficResponse, 0, len(online))
+	for id, u := range online {
+		d := daily[id]
+		var stats traffic.UserTrafficInfo
+		if userStats := h.trafficManager.GetUserTraffic(id); userStats != nil {
+			stats = userStats.Snapshot(now)
+		}
+		down += d.DownloadBytes
+		up += d.UploadBytes
+		users = append(users, RealtimeTrafficResponse{
+			UserID: id, Username: u.Username, Note: u.Note, ActiveConns: u.ActiveConns,
+			InboundRate: stats.InboundRate, OutboundRate: stats.OutboundRate, TotalRate: stats.TotalRate,
+			TodayDownloadBytes: d.DownloadBytes, TodayUploadBytes: d.UploadBytes, TodayTotalBytes: d.TotalBytes,
 		})
 	}
-
+	sort.Slice(users, func(i, j int) bool { return users[i].UserID < users[j].UserID })
 	writeSuccess(w, map[string]interface{}{
-		"timestamp": snapshot.Timestamp.Format("2006-01-02T15:04:05Z"),
-		"total": map[string]interface{}{
-			"inbound":  snapshot.Total.GetInbound(),
-			"outbound": snapshot.Total.GetOutbound(),
-			"total":    snapshot.Total.GetTotal(),
-		},
-		"count": len(userResponses),
-		"users": userResponses,
+		"timestamp": now.UTC().Format(time.RFC3339),
+		"date":      date, "today_total_bytes": today,
+		"total": map[string]int64{"inbound": down, "outbound": up, "total": down + up},
+		"count": len(users), "users": users,
 	})
 }
 
-// handleGetDailyTraffic 获取按日流量汇总
 func (h *SessionHandler) handleGetDailyTraffic(w http.ResponseWriter, r *http.Request) {
 	date := r.URL.Query().Get("date")
 	if date == "" {
-		date = time.Now().Format("2006-01-02")
-	}
-
-	if h.repo == nil {
-		writeSuccess(w, map[string]interface{}{
-			"date":            date,
-			"count":           0,
-			"traffic":         []DailyTrafficResponse{},
-			"persist_enabled": false,
-		})
+		date = time.Now().Format(time.DateOnly)
+	} else if _, err := time.Parse(time.DateOnly, date); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid date")
 		return
 	}
-
-	dailyList, err := h.repo.GetAllDaily(r.Context(), date)
+	dailyList, err := h.trafficManager.DailyTotals(r.Context(), h.repo, date)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
@@ -262,7 +278,7 @@ func (h *SessionHandler) handleGetDailyTraffic(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	var responses []DailyTrafficResponse
+	responses := make([]DailyTrafficResponse, 0, len(dailyList))
 	for _, daily := range dailyList {
 		resp := DailyTrafficResponse{
 			UserID:          daily.UserID,
@@ -280,11 +296,12 @@ func (h *SessionHandler) handleGetDailyTraffic(w http.ResponseWriter, r *http.Re
 		responses = append(responses, resp)
 	}
 
+	sort.Slice(responses, func(i, j int) bool { return responses[i].UserID < responses[j].UserID })
 	writeSuccess(w, map[string]interface{}{
 		"date":            date,
 		"count":           len(responses),
 		"traffic":         responses,
-		"persist_enabled": true,
+		"persist_enabled": h.repo != nil,
 	})
 }
 

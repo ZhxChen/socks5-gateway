@@ -197,6 +197,10 @@ func (m *connectHandler) Handle(ctx context.Context, writer io.Writer, req *sock
 		remoteAddr, _ = ctx.Value(remoteAddrKey{}).(string)
 	}
 
+	clientConn, ok := writer.(net.Conn)
+	if !ok {
+		return fmt.Errorf("writer is not a net.Conn")
+	}
 	targetAddr := req.DestAddr.String()
 
 	if userID != 0 && m.trafficManager != nil {
@@ -205,11 +209,18 @@ func (m *connectHandler) Handle(ctx context.Context, writer io.Writer, req *sock
 
 	// 获取或创建聚合会话（同用户+同源IP 复用同一会话）
 	var sessionID string
+	var registration *session.Connection
 	if userID != 0 && m.sessionManager != nil {
 		sess := m.sessionManager.GetOrCreateSession(userID, username, userNote, remoteAddr)
 		sessionID = sess.ID
-		m.sessionManager.IncrementConns(sessionID)
-		defer m.sessionManager.DecrementConns(sessionID)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		registration = m.sessionManager.RegisterConn(sess, clientConn, cancel)
+		if registration == nil {
+			return net.ErrClosed
+		}
+		defer m.sessionManager.UnregisterConn(registration)
 	}
 
 	m.logger.Debug("socks5 connect started",
@@ -233,15 +244,13 @@ func (m *connectHandler) Handle(ctx context.Context, writer io.Writer, req *sock
 		return fmt.Errorf("connect to target %s: %w", targetAddr, err)
 	}
 	defer targetConn.Close()
+	if registration != nil && !m.sessionManager.AttachTarget(registration, targetConn) {
+		return net.ErrClosed
+	}
 
 	// 发送成功响应
 	if err := socks5.SendReply(writer, statute.RepSuccess, targetConn.LocalAddr()); err != nil {
 		return fmt.Errorf("failed to send reply: %w", err)
-	}
-
-	clientConn, ok := writer.(net.Conn)
-	if !ok {
-		return fmt.Errorf("writer is not a net.Conn")
 	}
 
 	// 双向 relay
@@ -264,14 +273,14 @@ func (m *connectHandler) dialContext(ctx context.Context, network, addr string) 
 	userID, _ := ctx.Value(userIDKey{}).(int64)
 	sessionID, _ := ctx.Value(sessionIDKey{}).(string)
 
-	if userID == 0 || m.trafficManager == nil {
-		return net.Dial(network, addr)
-	}
-
-	conn, err := net.Dial(network, addr)
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
 
+	if userID == 0 || m.trafficManager == nil {
+		return conn, nil
+	}
 	return WrapConn(conn, userID, sessionID, m.trafficManager, m.sessionManager, proxiedConnIdleTimeout), nil
 }

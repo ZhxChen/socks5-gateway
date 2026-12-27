@@ -9,6 +9,9 @@ import { DataTable, LineChart, Toast } from '../components.js';
 let realtimeTable = null;
 let dailyTable = null;
 let currentTab = 'realtime';
+// 五秒窗口可能产生小于 1 B/s 的读数，保留小数和字节单位。
+const displayRate = rate => rate > 0 && rate < 1 ? `${rate.toFixed(1)} B/s` : formatSpeed(rate);
+
 let refreshInterval = null;
 let trafficChart = null;
 
@@ -100,29 +103,33 @@ export default {
                     render: row => `<span style="color:var(--text-secondary);">${this.escapeHtml(row.note || '')}</span>`
                 },
                 {
+                    key: 'active_conns',
+                    label: '活跃连接'
+                },
+                {
                     key: 'inbound_rate',
                     label: '下行速率',
-                    render: row => formatSpeed(row.inbound_rate)
+                    render: row => displayRate(row.inbound_rate)
                 },
                 {
                     key: 'outbound_rate',
                     label: '上行速率',
-                    render: row => formatSpeed(row.outbound_rate)
+                    render: row => displayRate(row.outbound_rate)
                 },
                 {
-                    key: 'inbound_bytes',
-                    label: '总下行',
-                    render: row => formatBytes(row.inbound_bytes)
+                    key: 'today_download_bytes',
+                    label: '今日下行',
+                    render: row => formatBytes(row.today_download_bytes)
                 },
                 {
-                    key: 'outbound_bytes',
-                    label: '总上行',
-                    render: row => formatBytes(row.outbound_bytes)
+                    key: 'today_upload_bytes',
+                    label: '今日上行',
+                    render: row => formatBytes(row.today_upload_bytes)
                 },
                 {
-                    key: 'total_bytes',
-                    label: '总流量',
-                    render: row => formatBytes(row.total_bytes)
+                    key: 'today_total_bytes',
+                    label: '今日总流量',
+                    render: row => formatBytes(row.today_total_bytes)
                 }
             ]
         });

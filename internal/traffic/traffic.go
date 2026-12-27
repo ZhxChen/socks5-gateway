@@ -74,27 +74,60 @@ type UserTrafficStats struct {
 	Username string
 	Note     string
 	TrafficCounter
-	StartTime time.Time
-	LastTime  time.Time
+	StartTime      time.Time
+	LastTime       time.Time
+	mu             sync.Mutex
+	pending        map[string]*store.TrafficDaily
+	persistEnabled bool
 }
 
-func (uts *UserTrafficStats) UpdateLastTime() {
-	uts.LastTime = time.Now()
+func (u *UserTrafficStats) AddInbound(n int64)  { u.record(time.Now(), n, 0) }
+func (u *UserTrafficStats) AddOutbound(n int64) { u.record(time.Now(), 0, n) }
+
+// 在收发时确定日期，跨日后仍可按原日期重试写入。
+func (u *UserTrafficStats) record(now time.Time, down, up int64) string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	date := now.Format(time.DateOnly)
+	d := u.pending[date]
+	if d == nil {
+		if u.pending == nil {
+			u.pending = make(map[string]*store.TrafficDaily)
+		} else if !u.persistEnabled {
+			for previous := range u.pending {
+				if previous < date {
+					delete(u.pending, previous)
+				}
+			}
+		}
+		d = &store.TrafficDaily{UserID: u.UserID, Date: date}
+		u.pending[date] = d
+	}
+	d.DownloadBytes += down
+	d.UploadBytes += up
+	d.TotalBytes += down + up
+	d.UpdatedAt = now
+	u.LastTime = now
+	if down > 0 {
+		u.TrafficCounter.AddInbound(down)
+	}
+	if up > 0 {
+		u.TrafficCounter.AddOutbound(up)
+	}
+	return u.Username
 }
 
 type TrafficManager struct {
-	userStats           map[int64]*UserTrafficStats
-	aggregator          *TrafficAggregator
-	mu                  sync.RWMutex
-	logger              *slog.Logger
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	persistInterval     time.Duration
-	persistEnabled      bool
-	repo                store.TrafficRepository
-	lastPersist         map[int64]int64 // 上次已持久化的累计 total
-	lastPersistInbound  map[int64]int64 // 上次已持久化的 inbound 累计值
-	lastPersistOutbound map[int64]int64 // 上次已持久化的 outbound 累计值
+	userStats       map[int64]*UserTrafficStats
+	aggregator      *TrafficAggregator
+	mu              sync.RWMutex
+	logger          *slog.Logger
+	ctx             context.Context
+	cancel          context.CancelFunc
+	persistInterval time.Duration
+	persistEnabled  bool
+	repo            store.TrafficRepository
+	persistMu       sync.RWMutex // 串行化落库和基线切换，查询期间不阻塞代理收发。
 }
 
 func NewTrafficManager(logger *slog.Logger, persistInterval time.Duration, persistEnabled bool) *TrafficManager {
@@ -104,17 +137,13 @@ func NewTrafficManager(logger *slog.Logger, persistInterval time.Duration, persi
 
 	ctx, cancel := context.WithCancel(context.Background())
 	tm := &TrafficManager{
-		userStats:           make(map[int64]*UserTrafficStats),
-		aggregator:          NewTrafficAggregator(logger),
-		logger:              logger,
-		ctx:                 ctx,
-		cancel:              cancel,
-		persistInterval:     persistInterval,
-		persistEnabled:      persistEnabled,
-		repo:                nil, // 稍后通过 SetRepository 注入
-		lastPersist:         make(map[int64]int64),
-		lastPersistInbound:  make(map[int64]int64),
-		lastPersistOutbound: make(map[int64]int64),
+		userStats:       make(map[int64]*UserTrafficStats),
+		aggregator:      NewTrafficAggregator(logger),
+		logger:          logger,
+		ctx:             ctx,
+		cancel:          cancel,
+		persistInterval: persistInterval,
+		persistEnabled:  persistEnabled,
 	}
 	if persistEnabled {
 		go tm.persistLoop()
@@ -124,35 +153,21 @@ func NewTrafficManager(logger *slog.Logger, persistInterval time.Duration, persi
 
 // SetRepository 设置流量仓储
 func (tm *TrafficManager) SetRepository(repo store.TrafficRepository) {
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
 	tm.repo = repo
 }
 
 func (tm *TrafficManager) RecordInbound(userID int64, n int64) {
 	stats := tm.GetOrCreateUserTraffic(userID, "", "")
-	if stats != nil {
-		stats.AddInbound(n)
-		stats.UpdateLastTime()
-
-		// 同时记录到聚合器
-		if tm.aggregator != nil {
-			tm.aggregator.RecordTraffic(userID, stats.Username, n, 0)
-		}
-	}
+	username := stats.record(time.Now(), n, 0)
+	tm.aggregator.RecordTraffic(userID, username, n, 0)
 }
 
 func (tm *TrafficManager) RecordOutbound(userID int64, n int64) {
 	stats := tm.GetOrCreateUserTraffic(userID, "", "")
-	if stats != nil {
-		stats.AddOutbound(n)
-		stats.UpdateLastTime()
-
-		// 同时记录到聚合器
-		if tm.aggregator != nil {
-			tm.aggregator.RecordTraffic(userID, stats.Username, 0, n)
-		}
-	}
+	username := stats.record(time.Now(), 0, n)
+	tm.aggregator.RecordTraffic(userID, username, 0, n)
 }
 
 func (tm *TrafficManager) GetOrCreateUserTraffic(userID int64, username, note string) *UserTrafficStats {
@@ -168,6 +183,8 @@ func (tm *TrafficManager) GetOrCreateUserTraffic(userID int64, username, note st
 
 	// 二次检查
 	if stats, exists := tm.userStats[userID]; exists {
+		stats.mu.Lock()
+		defer stats.mu.Unlock()
 		if username != "" {
 			stats.Username = username
 		}
@@ -178,11 +195,12 @@ func (tm *TrafficManager) GetOrCreateUserTraffic(userID int64, username, note st
 	}
 
 	stats := &UserTrafficStats{
-		UserID:    userID,
-		Username:  username,
-		Note:      note,
-		StartTime: time.Now(),
-		LastTime:  time.Now(),
+		UserID:         userID,
+		persistEnabled: tm.persistEnabled,
+		Username:       username,
+		Note:           note,
+		StartTime:      time.Now(),
+		LastTime:       time.Now(),
 	}
 
 	// 启用速率计算
@@ -199,53 +217,28 @@ func (tm *TrafficManager) GetUserTraffic(userID int64) *UserTrafficStats {
 	return tm.userStats[userID]
 }
 
-func (tm *TrafficManager) GetSnapshot() *TrafficSnapshot {
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-
-	return tm.buildSnapshotLocked(time.Now())
+// Snapshot 同时读取用户信息、流量和速率，避免读到写入中的时间戳。
+func (u *UserTrafficStats) Snapshot(now time.Time) UserTrafficInfo {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	in, out := u.GetInbound(), u.GetOutbound()
+	inRate, outRate := u.rateCalculator.rates(now.Unix())
+	return UserTrafficInfo{
+		UserID: u.UserID, Username: u.Username, Note: u.Note,
+		InboundBytes: in, OutboundBytes: out, TotalBytes: in + out,
+		InboundRate: inRate, OutboundRate: outRate, TotalRate: inRate + outRate,
+		StartTime: u.StartTime, LastTime: u.LastTime,
+	}
 }
 
-func (tm *TrafficManager) buildSnapshotLocked(now time.Time) *TrafficSnapshot {
-
-	snapshot := &TrafficSnapshot{
-		Timestamp: now,
-		Users:     make(map[int64]UserTrafficInfo),
-		Total: TrafficCounter{
-			InboundBytes:  0,
-			OutboundBytes: 0,
-		},
+func (tm *TrafficManager) GetSnapshot() *TrafficSnapshot {
+	snapshot := &TrafficSnapshot{Timestamp: time.Now(), Users: make(map[int64]UserTrafficInfo)}
+	for _, u := range tm.users() {
+		info := u.Snapshot(snapshot.Timestamp)
+		snapshot.Users[info.UserID] = info
+		snapshot.Total.InboundBytes += info.InboundBytes
+		snapshot.Total.OutboundBytes += info.OutboundBytes
 	}
-
-	var totalInbound, totalOutbound int64
-
-	for userID, stats := range tm.userStats {
-		inbound := stats.GetInbound()
-		outbound := stats.GetOutbound()
-		inboundRate := stats.GetInboundRate()
-		outboundRate := stats.GetOutboundRate()
-
-		snapshot.Users[userID] = UserTrafficInfo{
-			UserID:        userID,
-			Username:      stats.Username,
-			Note:          stats.Note,
-			InboundBytes:  inbound,
-			OutboundBytes: outbound,
-			TotalBytes:    inbound + outbound,
-			InboundRate:   inboundRate,
-			OutboundRate:  outboundRate,
-			TotalRate:     inboundRate + outboundRate,
-			StartTime:     stats.StartTime,
-			LastTime:      stats.LastTime,
-		}
-
-		totalInbound += inbound
-		totalOutbound += outbound
-	}
-
-	snapshot.Total.InboundBytes = totalInbound
-	snapshot.Total.OutboundBytes = totalOutbound
-
 	return snapshot
 }
 
@@ -263,283 +256,223 @@ func (tm *TrafficManager) persistLoop() {
 	}
 }
 
-func (tm *TrafficManager) persistStats() {
+// users 只在复制索引时持锁，SQLite 操作期间允许建立连接和记录流量。
+func (tm *TrafficManager) users() []*UserTrafficStats {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
+	users := make([]*UserTrafficStats, 0, len(tm.userStats))
+	for _, u := range tm.userStats {
+		users = append(users, u)
+	}
+	return users
+}
 
-	// 如果没有仓库，只打印日志
+func (tm *TrafficManager) persistStats() {
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
 	if tm.repo == nil {
-		snapshot := tm.buildSnapshotLocked(time.Now())
-		if len(snapshot.Users) > 0 {
-			tm.logger.Info("traffic stats snapshot",
-				"users", len(snapshot.Users),
-				"total_bytes", snapshot.Total.GetTotal(),
-				"inbound", snapshot.Total.GetInbound(),
-				"outbound", snapshot.Total.GetOutbound(),
-			)
-		}
+		snapshot := tm.GetSnapshot()
+		tm.logger.Debug("traffic stats snapshot", "users", len(snapshot.Users), "total_bytes", snapshot.Total.GetTotal())
 		return
 	}
-
-	// 持久化到数据库：只写增量，避免 SQL 累加逻辑重复计算
-	date := time.Now().Format("2006-01-02")
-	for userID, stats := range tm.userStats {
-		inbound := stats.GetInbound()
-		outbound := stats.GetOutbound()
-		currentTotal := inbound + outbound
-
-		lastTotal := tm.lastPersist[userID]
-		// 没有新增流量，跳过
-		if currentTotal <= lastTotal {
-			continue
-		}
-
-		// 只计算增量
-		deltaInbound := inbound - tm.lastPersistInbound[userID]
-		deltaOutbound := outbound - tm.lastPersistOutbound[userID]
-		if deltaInbound < 0 {
-			deltaInbound = 0
-		}
-		if deltaOutbound < 0 {
-			deltaOutbound = 0
-		}
-		deltaTotal := deltaInbound + deltaOutbound
-		if deltaTotal == 0 {
-			continue
-		}
-
-		daily := &store.TrafficDaily{
-			UserID:          userID,
-			Date:            date,
-			UploadBytes:     deltaOutbound,
-			DownloadBytes:   deltaInbound,
-			TotalBytes:      deltaTotal,
-			ConnectionCount: 0, // 不重复计数
-			UpdatedAt:       time.Now(),
-		}
-
-		if err := tm.repo.UpsertDaily(context.Background(), daily); err != nil {
-			tm.logger.Error("failed to persist traffic",
-				"user_id", userID,
-				"error", err)
-			continue
-		}
-
-		tm.lastPersist[userID] = currentTotal
-		tm.lastPersistInbound[userID] = inbound
-		tm.lastPersistOutbound[userID] = outbound
-		tm.logger.Debug("traffic persisted",
-			"user_id", userID,
-			"date", date,
-			"delta_total", deltaTotal,
-			"cumulative_total", currentTotal)
+	for _, u := range tm.users() {
+		tm.persistUser(u, false)
 	}
 }
 
-// FlushUserTraffic 刷新用户流量到数据库并重置
+// 只扣除已成功写入的快照，保留写入期间新收到的字节和失败日期。
+func (tm *TrafficManager) persistUser(u *UserTrafficStats, reset bool) {
+	u.mu.Lock()
+	pending := make([]store.TrafficDaily, 0, len(u.pending))
+	for _, d := range u.pending {
+		pending = append(pending, *d)
+	}
+	in, out := u.GetInbound(), u.GetOutbound()
+	u.mu.Unlock()
+
+	for _, d := range pending {
+		if err := tm.repo.UpsertDaily(context.Background(), &d); err != nil {
+			tm.logger.Error("failed to persist traffic", "user_id", u.UserID, "date", d.Date, "error", err)
+			reset = false
+			continue
+		}
+		u.mu.Lock()
+		cur := u.pending[d.Date]
+		if cur == nil {
+			u.mu.Unlock()
+			continue
+		}
+		cur.DownloadBytes -= d.DownloadBytes
+		cur.UploadBytes -= d.UploadBytes
+		cur.TotalBytes -= d.TotalBytes
+		if cur.TotalBytes == 0 {
+			delete(u.pending, d.Date)
+		}
+		u.mu.Unlock()
+	}
+	if reset {
+		u.mu.Lock()
+		atomic.AddInt64(&u.InboundBytes, -in)
+		atomic.AddInt64(&u.OutboundBytes, -out)
+		if u.GetTotal() == 0 {
+			u.rateCalculator.reset()
+		}
+		u.mu.Unlock()
+	}
+}
+
 func (tm *TrafficManager) FlushUserTraffic(userID int64) {
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-
-	if tm.repo == nil {
-		return
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
+	if u := tm.GetUserTraffic(userID); u != nil && tm.repo != nil {
+		tm.persistUser(u, true)
 	}
+}
 
-	// 获取当前流量
-	stats, exists := tm.userStats[userID]
-	if !exists {
-		return
-	}
+// PendingToday 返回当日未落库增量的副本，userID 为 0 时查询全部。
+func (tm *TrafficManager) PendingToday(userID int64) map[int64]store.TrafficDaily {
+	tm.persistMu.RLock()
+	defer tm.persistMu.RUnlock()
+	return tm.pendingFor(time.Now().Format(time.DateOnly), userID)
+}
 
-	date := time.Now().Format("2006-01-02")
-	inbound := stats.GetInbound()
-	outbound := stats.GetOutbound()
-
-	// 只写未持久化的增量
-	deltaInbound := inbound - tm.lastPersistInbound[userID]
-	deltaOutbound := outbound - tm.lastPersistOutbound[userID]
-	if deltaInbound < 0 {
-		deltaInbound = 0
-	}
-	if deltaOutbound < 0 {
-		deltaOutbound = 0
-	}
-	deltaTotal := deltaInbound + deltaOutbound
-
-	if deltaTotal > 0 {
-		daily := &store.TrafficDaily{
-			UserID:          userID,
-			Date:            date,
-			UploadBytes:     deltaOutbound,
-			DownloadBytes:   deltaInbound,
-			TotalBytes:      deltaTotal,
-			ConnectionCount: 0,
-			UpdatedAt:       time.Now(),
-		}
-
-		if err := tm.repo.UpsertDaily(context.Background(), daily); err != nil {
-			tm.logger.Error("failed to flush user traffic",
-				"user_id", userID,
-				"error", err)
-			return
+func (tm *TrafficManager) pendingFor(date string, userID int64) map[int64]store.TrafficDaily {
+	result := make(map[int64]store.TrafficDaily)
+	add := func(u *UserTrafficStats) {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if d := u.pending[date]; d != nil {
+			result[u.UserID] = *d
 		}
 	}
-
-	// 重置流量统计
-	stats.InboundBytes = 0
-	stats.OutboundBytes = 0
-	if stats.rateCalculator != nil {
-		stats.rateCalculator = NewRateCalculator()
+	if userID != 0 {
+		if u := tm.GetUserTraffic(userID); u != nil {
+			add(u)
+		}
+	} else {
+		for _, u := range tm.users() {
+			add(u)
+		}
 	}
+	return result
+}
 
-	tm.lastPersist[userID] = 0
-	tm.lastPersistInbound[userID] = 0
-	tm.lastPersistOutbound[userID] = 0
-	tm.logger.Info("user traffic flushed and reset",
-		"user_id", userID,
-		"date", date,
-		"delta_total", deltaTotal)
+// DailyTotals 在同一持久化基线下合并数据库和增量，避免落库时重计或漏计。
+func (tm *TrafficManager) DailyTotals(ctx context.Context, repo store.TrafficRepository, date string) (map[int64]store.TrafficDaily, error) {
+	tm.persistMu.RLock()
+	defer tm.persistMu.RUnlock()
+	totals := tm.pendingFor(date, 0)
+	if repo == nil {
+		return totals, nil
+	}
+	rows, err := repo.GetAllDaily(ctx, date)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		d := totals[row.UserID]
+		merged := *row
+		merged.DownloadBytes += d.DownloadBytes
+		merged.UploadBytes += d.UploadBytes
+		merged.TotalBytes += d.TotalBytes
+		if d.UpdatedAt.After(merged.UpdatedAt) {
+			merged.UpdatedAt = d.UpdatedAt
+		}
+		totals[row.UserID] = merged
+	}
+	return totals, nil
 }
 
 func (tm *TrafficManager) Close() {
 	tm.cancel()
-
-	if tm.persistEnabled && tm.repo != nil {
-		tm.mu.RLock()
-		userIDs := make([]int64, 0, len(tm.userStats))
-		for userID := range tm.userStats {
-			userIDs = append(userIDs, userID)
-		}
-		tm.mu.RUnlock()
-
-		for _, userID := range userIDs {
-			tm.FlushUserTraffic(userID)
-		}
+	if tm.persistEnabled {
+		tm.persistStats()
 	}
-
+	tm.aggregator.Close()
 	tm.mu.Lock()
-	defer tm.mu.Unlock()
-
 	tm.userStats = make(map[int64]*UserTrafficStats)
-	tm.lastPersist = make(map[int64]int64)
-	tm.lastPersistInbound = make(map[int64]int64)
-	tm.lastPersistOutbound = make(map[int64]int64)
+	tm.mu.Unlock()
 	tm.logger.Info("traffic manager closed")
 }
 
-// RateCalculator 速率计算器使用滑动窗口算法
+const rateWindow = 5
+const idleSeconds = 3
+
+type rateBucket struct {
+	second  int64
+	in, out int64
+}
+
 type RateCalculator struct {
-	inboundWindow  []time.Time
-	outboundWindow []time.Time
-	inboundBytes   []int64
-	outboundBytes  []int64
-	windowDuration time.Duration
-	mu             sync.Mutex
+	mu      sync.Mutex
+	buckets [rateWindow]rateBucket
 }
 
-// NewRateCalculator 创建速率计算器，默认窗口为 10 秒
-func NewRateCalculator() *RateCalculator {
-	return &RateCalculator{
-		inboundWindow:  make([]time.Time, 0, 1000),
-		outboundWindow: make([]time.Time, 0, 1000),
-		inboundBytes:   make([]int64, 0, 1000),
-		outboundBytes:  make([]int64, 0, 1000),
-		windowDuration: 10 * time.Second,
-	}
-}
+func NewRateCalculator() *RateCalculator { return &RateCalculator{} }
 
-// AddInbound 添加入站字节数
-func (rc *RateCalculator) AddInbound(n int64) {
+func (rc *RateCalculator) reset() {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-
-	now := time.Now()
-	rc.inboundWindow = append(rc.inboundWindow, now)
-	rc.inboundBytes = append(rc.inboundBytes, n)
-	rc.cleanupWindow(now)
+	rc.buckets = [rateWindow]rateBucket{}
 }
 
-// AddOutbound 添加出站字节数
-func (rc *RateCalculator) AddOutbound(n int64) {
+func (rc *RateCalculator) AddInbound(n int64)  { rc.add(time.Now().Unix(), n, 0) }
+func (rc *RateCalculator) AddOutbound(n int64) { rc.add(time.Now().Unix(), 0, n) }
+
+func (rc *RateCalculator) add(second, in, out int64) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-
-	now := time.Now()
-	rc.outboundWindow = append(rc.outboundWindow, now)
-	rc.outboundBytes = append(rc.outboundBytes, n)
-	rc.cleanupWindow(now)
+	b := &rc.buckets[second%rateWindow]
+	if b.second > second {
+		return
+	}
+	if b.second != second {
+		*b = rateBucket{second: second}
+	}
+	b.in += in
+	b.out += out
 }
 
-// cleanupWindow 清理窗口外的数据
-func (rc *RateCalculator) cleanupWindow(now time.Time) {
-	cutoff := now.Add(-rc.windowDuration)
-
-	// 清理入站数据
-	for len(rc.inboundWindow) > 0 && rc.inboundWindow[0].Before(cutoff) {
-		rc.inboundWindow = rc.inboundWindow[1:]
-		rc.inboundBytes = rc.inboundBytes[1:]
+// 上下行独立判断空闲，固定五秒分母避免短时突发导致尖峰。
+func (rc *RateCalculator) rates(now int64) (float64, float64) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	var in, out int64
+	var activeIn, activeOut bool
+	for _, b := range rc.buckets {
+		age := now - b.second
+		if age < 0 || age >= rateWindow {
+			continue
+		}
+		in += b.in
+		out += b.out
+		if age < idleSeconds {
+			activeIn = activeIn || b.in > 0
+			activeOut = activeOut || b.out > 0
+		}
 	}
-
-	// 清理出站数据
-	for len(rc.outboundWindow) > 0 && rc.outboundWindow[0].Before(cutoff) {
-		rc.outboundWindow = rc.outboundWindow[1:]
-		rc.outboundBytes = rc.outboundBytes[1:]
+	if !activeIn {
+		in = 0
 	}
+	if !activeOut {
+		out = 0
+	}
+	return float64(in) / rateWindow, float64(out) / rateWindow
 }
 
-// GetInboundRate 获取入站速率（字节/秒）
 func (rc *RateCalculator) GetInboundRate() float64 {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-
-	if len(rc.inboundWindow) == 0 {
-		return 0
-	}
-
-	first := rc.inboundWindow[0]
-	last := rc.inboundWindow[len(rc.inboundWindow)-1]
-	duration := last.Sub(first).Seconds()
-
-	if duration <= 0 {
-		duration = 1
-	}
-
-	totalBytes := int64(0)
-	for _, b := range rc.inboundBytes {
-		totalBytes += b
-	}
-
-	return float64(totalBytes) / duration
+	in, _ := rc.rates(time.Now().Unix())
+	return in
 }
 
-// GetOutboundRate 获取出站速率（字节/秒）
 func (rc *RateCalculator) GetOutboundRate() float64 {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-
-	if len(rc.outboundWindow) == 0 {
-		return 0
-	}
-
-	first := rc.outboundWindow[0]
-	last := rc.outboundWindow[len(rc.outboundWindow)-1]
-	duration := last.Sub(first).Seconds()
-
-	if duration <= 0 {
-		duration = 1
-	}
-
-	totalBytes := int64(0)
-	for _, b := range rc.outboundBytes {
-		totalBytes += b
-	}
-
-	return float64(totalBytes) / duration
+	_, out := rc.rates(time.Now().Unix())
+	return out
 }
 
-// GetTotalRate 获取总速率（字节/秒）
 func (rc *RateCalculator) GetTotalRate() float64 {
-	return rc.GetInboundRate() + rc.GetOutboundRate()
+	in, out := rc.rates(time.Now().Unix())
+	return in + out
 }
 
 // EnableRateCalculation 启用速率计算

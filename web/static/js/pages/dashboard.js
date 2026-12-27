@@ -6,10 +6,12 @@ import { api } from '../api.js';
 import { formatBytes, formatSpeed, formatRelativeTime, dateUtils } from '../utils.js';
 import { Toast, LineChart } from '../components.js';
 
+// 五秒窗口可能产生小于 1 B/s 的读数，保留小数和字节单位。
+const displayRate = rate => rate > 0 && rate < 1 ? `${rate.toFixed(1)} B/s` : formatSpeed(rate);
+
 let refreshInterval = null;
 let trafficChart = null;
 let usersTotal = 0;
-let todayTrafficTotal = 0;
 
 export default {
     name: 'dashboard',
@@ -18,7 +20,6 @@ export default {
     init() {
         trafficChart = null;
         usersTotal = 0;
-        todayTrafficTotal = 0;
         this.render();
         this.loadData();
         this.startAutoRefresh();
@@ -51,13 +52,14 @@ export default {
                         <thead>
                             <tr>
                                 <th>用户名</th>
+                                <th>活跃连接</th>
                                 <th>下行速率</th>
                                 <th>上行速率</th>
-                                <th>总流量</th>
+                                <th>今日流量</th>
                             </tr>
                         </thead>
                         <tbody id="realtime-users">
-                            <tr><td colspan="4" class="text-center">加载中...</td></tr>
+                            <tr><td colspan="5" class="text-center">加载中...</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -85,15 +87,14 @@ export default {
 
     async loadData() {
         try {
-            const [stats, realtime, auditLogs, usersPage, dailyTraffic] = await Promise.all([
+            const [stats, realtime, auditLogs, usersPage] = await Promise.all([
                 api.getStats(),
                 api.getRealtimeTraffic(),
                 api.getAuditLogs({ limit: 10 }),
-                api.getUsers({ page: 1, page_size: 1 }),
-                api.getDailyTraffic(dateUtils.today())
+                api.getUsers({ page: 1, page_size: 1 })
             ]);
 
-            this.renderStats(stats, usersPage, dailyTraffic);
+            this.renderStats(stats, realtime, usersPage);
             this.renderRealtimeTraffic(realtime);
             this.renderAuditLogs(auditLogs);
             this.loadTrafficChart();
@@ -102,21 +103,18 @@ export default {
         }
     },
 
-    renderStats(stats, usersPage, dailyTraffic) {
+    renderStats(stats, realtime, usersPage) {
         const grid = document.getElementById('stats-grid');
         if (!grid) return;
 
         if (typeof usersPage?.total === 'number') {
             usersTotal = usersPage.total;
         }
-        if (Array.isArray(dailyTraffic?.traffic)) {
-            todayTrafficTotal = dailyTraffic.traffic.reduce((sum, item) => sum + (item.total_bytes || 0), 0);
-        }
 
         const statsData = [
             { label: '在线用户数', value: stats.online_users || 0, suffix: '' },
             { label: '活跃会话数', value: stats.total_sessions || 0, suffix: '' },
-            { label: '今日流量', value: todayTrafficTotal, format: 'bytes' },
+            { label: '今日流量', value: realtime.today_total_bytes ?? 0, format: 'bytes' },
             { label: '总用户数', value: usersTotal, suffix: '' }
         ];
 
@@ -141,16 +139,17 @@ export default {
         const users = Array.isArray(realtime?.users) ? realtime.users : [];
 
         if (users.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="4" class="text-center text-muted">暂无在线用户</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">暂无在线用户</td></tr>';
             return;
         }
 
         tbody.innerHTML = users.map(user => `
             <tr>
                 <td>${this.escapeHtml(user.username || `#${user.user_id || '-'}`)}</td>
-                <td class="text-success">${formatSpeed(user.inbound_rate)}</td>
-                <td class="text-info">${formatSpeed(user.outbound_rate)}</td>
-                <td>${formatBytes(user.total_bytes ?? ((user.inbound_bytes || 0) + (user.outbound_bytes || 0)))}</td>
+                <td>${user.active_conns}</td>
+                <td class="text-success">${displayRate(user.inbound_rate)}</td>
+                <td class="text-info">${displayRate(user.outbound_rate)}</td>
+                <td>${formatBytes(user.today_total_bytes ?? 0)}</td>
             </tr>
         `).join('');
     },
@@ -249,7 +248,7 @@ export default {
                 api.getRealtimeTraffic()
             ]);
 
-            this.renderStats(stats);
+            this.renderStats(stats, realtime);
             this.renderRealtimeTraffic(realtime);
         } catch (error) {
             console.error('刷新实时数据失败:', error);
