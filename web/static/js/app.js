@@ -25,7 +25,13 @@ let currentPage = null;
 let pageContainer = null;
 let loginFormBound = false;
 
-function showAppShell() {
+function showAppShell(stats) {
+    const version = document.getElementById('server-version');
+    if (version && stats?.version) {
+        version.textContent = `服务端 ${stats.version}`;
+        version.title = stats.commit || '';
+        version.hidden = false;
+    }
     dom.hide(document.getElementById('login-page'));
     dom.show(document.getElementById('app'));
 }
@@ -63,11 +69,11 @@ function bindLoginForm() {
         try {
             // 验证 Token
             api.setToken(token);
-            await api.getStats();
+            const stats = await api.getStats();
 
             // 登录成功
             setLoginLoading(false);
-            showAppShell();
+            showAppShell(stats);
             window.location.hash = '#/dashboard';
 
         } catch (error) {
@@ -122,8 +128,7 @@ function initApp() {
 async function validateToken(token) {
     try {
         api.setToken(token);
-        await api.getStats();
-        showAppShell();
+        showAppShell(await api.getStats());
         handleHashChange();
     } catch (error) {
         // Token 无效

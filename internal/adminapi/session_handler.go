@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"socks5proxy/internal/audit"
+	"socks5proxy/internal/buildinfo"
 	"socks5proxy/internal/session"
 	"socks5proxy/internal/store"
 	"socks5proxy/internal/traffic"
@@ -199,6 +200,8 @@ func (h *SessionHandler) handleGetSessionStats(w http.ResponseWriter, r *http.Re
 	writeSuccess(w, map[string]interface{}{
 		"total_sessions": count,
 		"online_users":   len(online),
+		"version":        buildinfo.Version,
+		"commit":         buildinfo.Commit,
 	})
 }
 

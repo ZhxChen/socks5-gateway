@@ -218,6 +218,18 @@ impl Desktop {
                     .child(self.button("home-link", "返回主页", Command::Home, cx))
                     .child(self.button("logs-link", LOGS, Command::Page(LOGS), cx))
                     .child(self.button("theme-link", "切换深浅主题", Command::Theme, cx))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_xs()
+                            .text_color(rgb(self.colors().muted))
+                            .child(format!(
+                                "v{} · {}",
+                                env!("CARGO_PKG_VERSION"),
+                                option_env!("S5_COMMIT").unwrap_or("dev")
+                            )),
+                    )
             }
         }
         panel

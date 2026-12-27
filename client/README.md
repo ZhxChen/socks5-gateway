@@ -1,8 +1,14 @@
 # socks5-client
 
-`socks5-gateway` 的 Windows 桌面代理客户端。当前实现是核心垂直切片加 M1 Hook 原型：本地 SOCKS5/HTTP CONNECT 入口、规则、直连/上游代理/阻断、上游 SOCKS5 认证、连接记录、CLI、凭据管理器自检，以及 x64 主模块 IAT 的 `connect`/`WSAConnect` 受控 Hook。GPUI、完整 Hook 兼容性、UDP/BIND 与 DNS 拦截尚未实现。
+`socks5-gateway` 的 Windows 10/11 x64 客户端，提供 GPUI 桌面界面、CLI、本地 SOCKS5/HTTP CONNECT 入口、按应用分流、WinDivert 透明代理和 x64 Hook 快捷启动。
 
-当前验证：Windows 原生构建通过，`cargo test --workspace --all-targets` 的 74 个测试通过、3 个真实服务端测试默认 ignored（含 Hook 经真实服务端的 IP/域名代理链路测试，单独执行通过）。`cargo fmt --check` 和 `cargo clippy -- -D warnings` 已通过。受控 Hook 冒烟覆盖直连、阻断、应用规则和 agent 未运行失败关闭；Hook 命名管道以“仅当前用户”的显式 DACL 创建。支持常驻 agent：`socks5-client start/stop/status` 经控制命名管道管理（Windows）。
+## 下载和升级
+
+从 [GitHub Releases](https://github.com/zhxchen/socks5-gateway/releases) 下载对应版本的 Windows x64 ZIP，核对同页 SHA256SUMS 后完整解压。启动 `socks5-client-ui.exe`，在“文件”中新建配置或导入管理员提供的 `.s5profile`。启用透明代理需要管理员权限。应用本身未签名，WinDivert 驱动使用官方签名版本。详见[随包说明](README.txt)。
+
+升级时先退出旧版，再解压到新目录。保留旧版直到确认新版本可以读取原有受保护配置。各版本需要使用相同的发行密钥，普通开发构建生成的临时密钥不能保证互通。密钥嵌入可执行文件，无法防范控制本机的用户。请勿在配置中分发管理员 Token 或密码。
+
+历史验证（M1 阶段）：Windows 原生构建通过，`cargo test --workspace --all-targets` 的 74 个测试通过、3 个真实服务端测试默认 ignored（含 Hook 经真实服务端的 IP/域名代理链路测试，单独执行通过）。`cargo fmt --check` 和 `cargo clippy -- -D warnings` 已通过。受控 Hook 冒烟覆盖直连、阻断、应用规则和 agent 未运行失败关闭；Hook 命名管道以“仅当前用户”的显式 DACL 创建。支持常驻 agent：`socks5-client start/stop/status` 经控制命名管道管理（Windows）。
 
 ## Windows 构建
 

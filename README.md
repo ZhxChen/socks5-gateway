@@ -2,7 +2,20 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-面向 Linux 部署的 SOCKS5 代理服务，提供用户管理、在线会话、流量统计，以及基于 Token 的管理 API / Web UI。项目默认使用 Docker 完成构建、测试和部署，数据库使用 SQLite。
+面向 Linux 部署的 SOCKS5 代理服务，提供用户管理、在线会话、流量统计，以及基于 Token 的管理 API / Web UI。服务端使用 Docker 部署，数据库使用 SQLite。配套 Windows 10/11 x64 客户端提供桌面界面和命令行入口。
+
+## 下载和版本
+
+在 [GitHub Releases](https://github.com/zhxchen/socks5-gateway/releases) 选择版本。以 `v0.2.0-beta.1` 为例，以下是发布后的对应产物。
+
+| 平台 | 获取方式 |
+| --- | --- |
+| Windows 10/11 x64 | 下载 `socks5-client-0.2.0-beta.1-windows-x64.zip` 和 `SHA256SUMS` |
+| Linux amd64 / arm64 | `docker pull ghcr.io/zhxchen/socks5-gateway:0.2.0-beta.1` |
+
+Windows 使用 PowerShell 的 `Get-FileHash .\socks5-client-0.2.0-beta.1-windows-x64.zip -Algorithm SHA256` 核对校验值。完整解压后运行 `socks5-client-ui.exe`，新建或导入配置。详见[客户端说明](client/README.md)。请选带有 `windows-x64` 的附件，GitHub 自动生成的 Source code 包只包含源码。
+
+建议生产环境固定镜像版本。预发布版不会更新 `latest`。后台侧栏、服务端 `--version`、客户端“查看”菜单和 CLI `--version` 均可查看版本。统一发行号不改变 `/api/client/v1` 协议版本，也不要求两端同时升级。
 
 ## 功能特性
 
@@ -86,6 +99,24 @@ make dev
 make shell
 ```
 
+## 维护者发布流程
+
+[CI](.github/workflows/ci.yml) 在 PR 与推送到 main 时执行 Go 静态检查、单测、镜像版本检查和 Windows 原生 Rust 检查、测试及试打包。试打包使用临时密钥，不供分发。正式发布由 [Release](.github/workflows/release.yml) 复用这些检查，并单独构建正式 ZIP。
+
+### 首次发布
+
+1. 在 GitHub 创建 `release` Environment，仅允许受保护的版本标签部署。在仓库限制 `v*` 标签的创建、移动和删除。确保 Actions 可写 Release 和对应 GHCR 包。私有仓库的下载者需具备仓库读取权限，镜像拉取权限另行配置。
+2. 将 **32 字节随机发行密钥的 Base64 编码**保存为该环境的 Secret `S5_PROFILE_KEY_BASE64`，妥善离线备份。缺失、格式错误或长度错误会阻止发布。若已分发受保护配置，优先沿用原密钥。无法沿用时，先用旧客户端解锁并在可信环境中迁移，确认新版能读取后再替换。不要把密钥、真实配置或用户凭据提交到仓库。
+3. 先发布预发布版，在 Windows 10/11 x64 实机验收升级后读取旧配置、桌面交互、凭据管理器、UAC、WinDivert 和 Hook。自动化构建不覆盖这些验收项。
+
+### 每次发布
+
+1. 更新 [Rust workspace 版本](client/Cargo.toml) 和 [锁文件](client/Cargo.lock) 中的工作区包，合入通过 CI 的提交。支持 `X.Y.Z` 及带 `-alpha.N`、`-beta.N` 或 `-rc.N` 的版本。
+2. 从目标提交创建并推送同版本标签，例如 `git tag -a v0.2.0-beta.1 -m "Release v0.2.0-beta.1"` 和 `git push origin v0.2.0-beta.1`。标签、工作区与锁文件必须一致。两端均从该提交构建。
+3. 检查 GitHub Release 的 ZIP、SHA256SUMS、镜像摘要和 GHCR 两个平台。发布流水线先推版本镜像，再创建 Release，最后仅为最高稳定版更新 `latest`。分发不触发服务部署。
+
+若中途失败，优先在 Actions 重跑失败的任务，也可手动运行 Release 并指定已有标签。流水线会复用版本、提交和平台匹配的已有镜像，核对已发布附件，不覆盖已有版本。遇到未完成的草稿需先人工核查。修改过源码或发行内容时使用新版本号。
+
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源。Windows 包内动态加载的 [WinDivert 2.2.2-A](https://reqrypt.org/windivert.html) 单独采用 LGPLv3，许可文本和对应源码随包提供。

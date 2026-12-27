@@ -6,6 +6,7 @@ use std::{env, fs, path::PathBuf};
 // 密钥会进入分发的程序，不能用它抵御控制本机的用户。
 fn main() {
     println!("cargo:rerun-if-env-changed=S5_PROFILE_KEY_FILE");
+    println!("cargo:rerun-if-env-changed=S5_DISTRIBUTION");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("profile.key");
     if let Some(file) = env::var_os("S5_PROFILE_KEY_FILE") {
         let file = PathBuf::from(file);
@@ -13,6 +14,8 @@ fn main() {
         let bytes = fs::read(file).expect("读取发行密钥失败");
         assert_eq!(bytes.len(), 32, "发行密钥长度必须为 32 字节");
         fs::write(&output, bytes).unwrap();
+    } else if env::var_os("S5_DISTRIBUTION").is_some() {
+        panic!("分发构建必须提供 S5_PROFILE_KEY_FILE");
     } else if !output.exists() {
         let mut key = [0u8; 32];
         OsRng.fill_bytes(&mut key);

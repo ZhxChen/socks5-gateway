@@ -10,10 +10,26 @@ import (
 	"testing"
 	"time"
 
+	"socks5proxy/internal/buildinfo"
 	"socks5proxy/internal/session"
 	"socks5proxy/internal/store"
 	"socks5proxy/internal/traffic"
 )
+
+func TestStatsIncludesBuildInfo(t *testing.T) {
+	sm := session.NewSessionManager(slog.Default(), nil)
+	defer sm.Close()
+	h := &SessionHandler{sessionManager: sm}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/stats", nil))
+	var response struct {
+		Data struct{ Version, Commit string }
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil ||
+		response.Data.Version != buildinfo.Version || response.Data.Commit != buildinfo.Commit {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
 
 func TestRealtimeAndDailyTraffic(t *testing.T) {
 	db, err := store.Open(":memory:")
