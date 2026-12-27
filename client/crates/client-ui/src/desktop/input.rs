@@ -20,6 +20,7 @@ impl Desktop {
     pub(super) fn text(&self) -> &str {
         match self.field {
             Some(Field::Admin) => &self.admin,
+            Some(Field::Account(i)) => &self.account.fields[i],
             Some(Field::Setting(key)) => &self.draft.fields[key as usize],
             Some(Field::Username) => &self.username,
             Some(Field::Password) => &self.password,
@@ -43,6 +44,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.account.changing {
+            return;
+        }
         let r = range
             .map(|r| bytes(self.text(), r))
             .or_else(|| self.marked.take())
@@ -63,11 +67,16 @@ impl Desktop {
         let end = start + value.len();
         match self.field {
             Some(Field::Username) => {
+                self.account.reset();
                 self.username.replace_range(r, value);
                 self.password.clear();
                 self.remember = false;
             }
-            Some(Field::Password) => self.password.replace_range(r, value),
+            Some(Field::Account(i)) => self.account.fields[i].replace_range(r, value),
+            Some(Field::Password) => {
+                self.account.reset();
+                self.password.replace_range(r, value)
+            }
             Some(Field::Admin) => self.admin.replace_range(r, value),
             Some(Field::Setting(key)) => {
                 if matches!(key, Setting::Target | Setting::TestApp) {
@@ -90,7 +99,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let k = &event.keystroke;
-        if self.marked.is_some() {
+        if self.account.changing || self.marked.is_some() {
             return;
         }
         match k.key.as_str() {
@@ -104,6 +113,14 @@ impl Desktop {
                 cx,
             ),
             "enter" if self.dialog.is_some() => self.handle(Command::Confirm, window, cx),
+            "tab" if matches!(self.dialog, Some(Dialog::Password)) => {
+                let next = if let Some(Field::Account(i)) = self.field {
+                    (i + 1) % 3
+                } else {
+                    0
+                };
+                self.set_field(Some(Field::Account(next)));
+            }
             "tab"
                 if self.dialog.is_none()
                     && self.page.is_none()

@@ -54,6 +54,8 @@ struct TrackerInner {
 /// 有界的内存连接记录，不把逐个连接写入磁盘。
 #[derive(Debug)]
 pub struct Tracker {
+    epoch: Instant,
+    samples: Mutex<[(u64, u64, u64); 10]>,
     capacity: usize,
     inner: Mutex<TrackerInner>,
     next_id: AtomicU64,
@@ -64,6 +66,8 @@ pub struct Tracker {
 impl Tracker {
     pub fn new(capacity: usize) -> Self {
         Self {
+            epoch: Instant::now(),
+            samples: Mutex::new([(0, 0, 0); 10]),
             capacity: capacity.max(1),
             inner: Mutex::new(TrackerInner {
                 recent: VecDeque::new(),
@@ -88,6 +92,7 @@ impl Tracker {
 
         ConnectionGuard {
             tracker: Arc::clone(self),
+            written: [AtomicU64::new(0), AtomicU64::new(0)],
             id,
             started_at: OffsetDateTime::now_utc(),
             start: Instant::now(),
@@ -106,6 +111,20 @@ impl Tracker {
                 duration_ms: 0,
             }),
         }
+    }
+
+    /// 最近一秒成功写入的代理数据（上行、下行），每 100ms 一个桶。
+    pub fn rates(&self) -> (u64, u64) {
+        self.rates_at((self.epoch.elapsed().as_millis() / 100) as u64)
+    }
+
+    fn rates_at(&self, now: u64) -> (u64, u64) {
+        self.samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|v| now.saturating_sub(v.0) < 10)
+            .fold((0, 0), |(up, down), v| (up + v.1, down + v.2))
     }
 
     pub fn active(&self) -> usize {
@@ -145,6 +164,7 @@ impl Tracker {
 
 /// 连接记录守卫。正常结束时显式 `finish`；被丢弃时记录为取消。
 pub struct ConnectionGuard {
+    written: [AtomicU64; 2],
     tracker: Arc<Tracker>,
     id: u64,
     started_at: OffsetDateTime,
@@ -153,6 +173,31 @@ pub struct ConnectionGuard {
 }
 
 impl ConnectionGuard {
+    pub(crate) fn written(&self, upload: bool, n: usize) {
+        self.written[usize::from(!upload)].fetch_add(n as u64, Ordering::Relaxed);
+        if !self
+            .record
+            .as_ref()
+            .is_some_and(|r| r.action == Action::Proxy)
+        {
+            return;
+        }
+        let mut samples = self
+            .tracker
+            .samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tick = (self.tracker.epoch.elapsed().as_millis() / 100) as u64;
+        let slot = &mut samples[(tick % 10) as usize];
+        if slot.0 != tick {
+            *slot = (tick, 0, 0)
+        }
+        if upload {
+            slot.1 += n as u64
+        } else {
+            slot.2 += n as u64
+        }
+    }
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -187,8 +232,8 @@ impl ConnectionGuard {
         };
         record.started_at = self.started_at;
         record.state = state;
-        record.bytes_up = bytes_up;
-        record.bytes_down = bytes_down;
+        record.bytes_up = bytes_up.max(self.written[0].load(Ordering::Relaxed));
+        record.bytes_down = bytes_down.max(self.written[1].load(Ordering::Relaxed));
         record.error = error;
         record.duration_ms = self.start.elapsed().as_millis() as u64;
         self.tracker.push(record);
@@ -214,6 +259,22 @@ mod tests {
 
     fn begin(tracker: &Arc<Tracker>, target: &str) -> ConnectionGuard {
         tracker.begin(target, None, Action::Proxy, Some("node".into()), None)
+    }
+
+    #[test]
+    fn idle_rates_expire_and_cancel_keeps_bytes() {
+        let tracker = Arc::new(Tracker::new(1));
+        let guard = begin(&tracker, "example");
+        guard.written(true, 123);
+        guard.written(false, 42);
+        assert_eq!(tracker.rates(), (123, 42));
+        assert_eq!(
+            tracker.rates_at(10 + tracker.epoch.elapsed().as_millis() as u64 / 100),
+            (0, 0)
+        );
+        drop(guard);
+        let r = &tracker.snapshot().recent[0];
+        assert_eq!((r.bytes_up, r.bytes_down), (123, 42));
     }
 
     #[test]

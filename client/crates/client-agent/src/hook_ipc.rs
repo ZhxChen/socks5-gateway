@@ -330,7 +330,7 @@ async fn handle_connection(mut pipe: NamedPipeServer, context: Arc<AgentContext>
         }
     };
 
-    let result = relay::relay(&mut client, &mut upstream, &context.cancel, &[]).await;
+    let result = relay::relay(&mut client, &mut upstream, &context.cancel, &[], &guard).await;
     match result {
         Ok(RelayOutcome::Completed { up, down }) => {
             guard.finish(ConnectionState::Closed, up, down, None)

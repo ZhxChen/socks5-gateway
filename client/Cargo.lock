@@ -788,6 +788,8 @@ dependencies = [
  "client-core",
  "client-platform",
  "secrecy",
+ "serde",
+ "serde_json",
  "subtle",
  "thiserror 1.0.69",
  "time",
@@ -828,6 +830,7 @@ dependencies = [
  "subtle",
  "thiserror 1.0.69",
  "toml 0.8.23",
+ "url",
 ]
 
 [[package]]
@@ -853,6 +856,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "secrecy",
+ "time",
  "tokio",
  "tokio-util",
 ]

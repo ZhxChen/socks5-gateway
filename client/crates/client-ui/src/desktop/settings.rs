@@ -7,6 +7,7 @@ use client_core::{
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Setting {
     Host,
+    ApiUrl,
     Port,
     Timeout,
     Target,
@@ -25,6 +26,7 @@ pub(super) enum Setting {
 impl Setting {
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::ApiUrl => "状态/账号服务地址",
             Self::Host => "服务器地址",
             Self::Port => "端口",
             Self::Timeout => "超时（秒）",
@@ -189,6 +191,7 @@ impl Draft {
         if let Some(s) = p.config().servers.get(index) {
             self.server = index;
             self.fields[Setting::Host as usize] = s.host.clone();
+            self.fields[Setting::ApiUrl as usize] = s.api_url.clone().unwrap_or_default();
             self.fields[Setting::Port as usize] = s.port.to_string();
             self.fields[Setting::Timeout as usize] = s
                 .connect_timeout_seconds
@@ -331,10 +334,17 @@ impl Desktop {
                         return;
                     };
                     let host = draft.get(Setting::Host).trim();
-                    changed_endpoint = s.host != host || s.port != port;
+                    let endpoint = draft.get(Setting::ApiUrl).trim();
+                    let api_url = (!endpoint.is_empty()).then(|| endpoint.to_owned());
+                    changed_endpoint = s.host != host || s.port != port || s.api_url != api_url;
+                    s.api_url = api_url;
                     s.host = host.into();
                     s.port = port;
                     s.connect_timeout_seconds = Some(timeout);
+                    if let Err(message) = s.account_url() {
+                        self.message = message;
+                        return;
+                    }
                     if s.validate().is_err() {
                         self.message =
                             "请检查服务器地址、端口（1–65535）及超时（1–300 秒）。".into();
@@ -398,6 +408,10 @@ impl Desktop {
             _ => return,
         }
         let Some(store) = &mut self.store else { return };
+        if changed_endpoint && store.remember(&self.username, None).is_err() {
+            self.message = "无法清除旧凭据，未更改服务地址。".into();
+            return;
+        }
         match store.save_active(&p.id, name, config, apps) {
             Ok(next) => {
                 if matches!(edit, Edit::Save) {
@@ -411,6 +425,7 @@ impl Desktop {
                 draft.deleting = None;
                 draft.editor = None;
                 if changed_endpoint {
+                    self.account.reset();
                     self.password.clear();
                     self.remember = false;
                     self.message = "已保存新地址。请在主页重新输入代理密码。".into();

@@ -22,10 +22,17 @@ import (
 	"socks5proxy/internal/auth"
 	"socks5proxy/internal/session"
 	"socks5proxy/internal/store"
+	"socks5proxy/internal/traffic"
 	"socks5proxy/internal/user"
 )
 
 func testControlsAPI(t *testing.T) (http.Handler, *store.UserRepo, *auth.AuthService, *store.DB) {
+	t.Helper()
+	h, repo, a, db, _, _ := testClientServices(t)
+	return h, repo, a, db
+}
+
+func testClientServices(t *testing.T) (http.Handler, *store.UserRepo, *auth.AuthService, *store.DB, *traffic.TrafficManager, *session.SessionManager) {
 	t.Helper()
 	db, err := store.Open(":memory:")
 	if err != nil {
@@ -54,8 +61,12 @@ func testControlsAPI(t *testing.T) (http.Handler, *store.UserRepo, *auth.AuthSer
 	auditSvc := audit.NewService(logs, logger)
 	svc.SetAuditService(auditSvc)
 	server := New("", "test", logger)
-	server.SetupWithServices(svc, sm, nil, auditSvc, logs, nil, nil, repo)
-	return server.mux, repo, a, db
+	tm := traffic.NewTrafficManager(logger, time.Hour, true)
+	tr := store.NewTrafficRepo(db)
+	tm.SetRepository(tr)
+	t.Cleanup(tm.Close)
+	server.SetupWithServices(svc, sm, tm, auditSvc, logs, tr, nil, repo)
+	return server.mux, repo, a, db, tm, sm
 }
 
 func call(t *testing.T, h http.Handler, method, path, body string, code int) string {

@@ -146,7 +146,7 @@ func (s *UserService) SaveWindow(ctx context.Context, w *store.Window, remove bo
 	return nil
 }
 
-func (s *UserService) change(ctx context.Context, ids []int64, p Patch, edit func(*store.User)) ([]*store.User, error) {
+func (s *UserService) change(ctx context.Context, ids []int64, p Patch, edit func(*store.User) error) ([]*store.User, error) {
 	e := s.Controller
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -176,7 +176,9 @@ func (s *UserService) change(ctx context.Context, ids []int64, p Patch, edit fun
 			u.Controls = a.Controls
 		}
 		if edit != nil {
-			edit(u)
+			if err := edit(u); err != nil {
+				return err
+			}
 		}
 		return p.Apply(&u.Controls)
 	})

@@ -587,7 +587,7 @@ async fn forward(mut stream: TcpStream, flow: Flow, ctx: Arc<AgentContext>) {
             return;
         }
     };
-    match relay(&mut stream, &mut upstream, &ctx.cancel, &[]).await {
+    match relay(&mut stream, &mut upstream, &ctx.cancel, &[], &guard).await {
         Ok(RelayOutcome::Completed { up, down }) => {
             guard.finish(ConnectionState::Closed, up, down, None)
         }

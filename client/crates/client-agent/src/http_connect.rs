@@ -74,7 +74,7 @@ pub async fn serve(
         prefix,
     } = established;
     let id = guard.id();
-    let result = relay::relay(&mut stream, &mut upstream, &context.cancel, &prefix).await;
+    let result = relay::relay(&mut stream, &mut upstream, &context.cancel, &prefix, &guard).await;
     let duration_ms = guard.elapsed_ms();
 
     match result {

@@ -9,6 +9,7 @@ import (
 
 // TrafficRepository 流量仓储接口
 type TrafficRepository interface {
+	UserTotals(ctx context.Context, userID int64, date string) (today, history int64, err error)
 	// UpsertDaily 插入或更新日流量统计
 	UpsertDaily(ctx context.Context, stat *TrafficDaily) error
 	// GetDaily 获取指定用户的日流量
@@ -177,4 +178,13 @@ func (r *TrafficRepo) GetTrafficByPeriod(ctx context.Context, userID int64, peri
 	}
 
 	return stats, nil
+}
+
+// UserTotals 在同一条查询中读取当日与全部历史，避免两次读取之间发生变化。
+func (r *TrafficRepo) UserTotals(ctx context.Context, userID int64, date string) (today, history int64, err error) {
+	err = r.db.QueryRowContext(ctx, `SELECT
+        COALESCE(SUM(CASE WHEN date = ? THEN total_bytes ELSE 0 END),0),
+        COALESCE(SUM(total_bytes),0) FROM traffic_daily WHERE user_id = ?`,
+		statDate(date), userID).Scan(&today, &history)
+	return
 }

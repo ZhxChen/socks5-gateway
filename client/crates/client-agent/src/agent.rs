@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -24,9 +24,8 @@ use crate::tracker::Tracker;
 pub(crate) struct AgentContext {
     pub(crate) engine: Engine,
     pub(crate) settings: AgentSettings,
-    pub(crate) credentials: HashMap<String, ResolvedCredential>,
+    pub(crate) credentials: CredentialHandle,
     pub(crate) tracker: Arc<Tracker>,
-    pub(crate) cooldowns: Arc<AuthCooldown>,
     pub(crate) fake_dns: Arc<FakeDns>,
     pub(crate) started_at: Instant,
     pub(crate) cancel: CancellationToken,
@@ -72,13 +71,12 @@ impl Agent {
 
         let cancel = CancellationToken::new();
         let tracker = Arc::new(Tracker::new(settings.recent_connections));
-        let cooldowns = Arc::new(AuthCooldown::new(settings.auth_failure_cooldown));
+        let credentials = CredentialHandle::new(credentials, settings.auth_failure_cooldown);
         let context = Arc::new(AgentContext {
             engine,
             settings,
             credentials,
             tracker,
-            cooldowns,
             fake_dns: Arc::new(FakeDns::new()),
             started_at: Instant::now(),
             cancel: cancel.clone(),
@@ -115,6 +113,10 @@ impl Agent {
         self.http_listener
             .as_ref()
             .and_then(|listener| listener.local_addr().ok())
+    }
+
+    pub fn credentials(&self) -> CredentialHandle {
+        self.context.credentials.clone()
     }
 
     pub fn tracker(&self) -> Arc<Tracker> {
@@ -314,4 +316,62 @@ fn validate_credentials(
         }
     }
     Ok(())
+}
+
+// 每次改密更换该服务器的冷却状态，旧请求的迟到失败不会影响新密码。
+type Login = (ResolvedCredential, Arc<AuthCooldown>);
+#[derive(Clone)]
+pub struct CredentialHandle {
+    entries: Arc<RwLock<HashMap<String, Login>>>,
+    duration: Duration,
+}
+impl CredentialHandle {
+    fn new(credentials: HashMap<String, ResolvedCredential>, duration: Duration) -> Self {
+        let entries = credentials
+            .into_iter()
+            .map(|(name, c)| (name, (c, Arc::new(AuthCooldown::new(duration)))))
+            .collect();
+        Self {
+            entries: Arc::new(RwLock::new(entries)),
+            duration,
+        }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<Login> {
+        self.entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+    pub fn update_password(&self, server: &str, username: &str, password: &str) -> bool {
+        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = entries.get_mut(server) else {
+            return false;
+        };
+        if entry.0.username != username {
+            return false;
+        }
+        *entry = (
+            ResolvedCredential::new(username, password),
+            Arc::new(AuthCooldown::new(self.duration)),
+        );
+        true
+    }
+}
+
+#[test]
+fn hot_password_replaces_only_matching_credentials() {
+    let handle = CredentialHandle::new(
+        HashMap::from([("node".into(), ResolvedCredential::new("alice", "before"))]),
+        Duration::from_secs(30),
+    );
+    let old = handle.get("node").unwrap().1;
+    old.mark_failure("node");
+    assert!(!handle.update_password("node", "bob", "wrong"));
+    assert!(handle.clone().update_password("node", "alice", "after!"));
+    old.mark_failure("node");
+    let (c, cooldown) = handle.get("node").unwrap();
+    assert_eq!(c.password.expose_secret(), "after!");
+    assert!(cooldown.remaining("node").is_none());
 }

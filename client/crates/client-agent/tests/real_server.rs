@@ -46,6 +46,7 @@ fn server_config(real: &RealServer) -> ServerConfig {
         host: real.host.clone(),
         port: real.port,
         username: real.username.clone(),
+        api_url: None,
         credential_target: None,
         connect_timeout_seconds: Some(10),
         note: None,

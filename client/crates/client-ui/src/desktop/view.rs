@@ -75,6 +75,10 @@ impl Desktop {
         let (id, label, value) = match field {
             Field::Username => ("user", "用户名", &self.username),
             Field::Password => ("password", "密码", &self.password),
+            Field::Account(i) => {
+                let label = ["原密码", "新密码", "确认新密码"][i];
+                (label, label, &self.account.fields[i])
+            }
             Field::Admin => ("admin", "管理员密码", &self.admin),
             Field::Setting(key) => (key.label(), key.label(), &self.draft.fields[key as usize]),
         };
@@ -115,7 +119,11 @@ impl Desktop {
                 div()
                     .text_sm()
                     .text_color(rgb(c.muted))
-                    .w(px(92.))
+                    .w(px(if field == Field::Setting(Setting::ApiUrl) {
+                        136.
+                    } else {
+                        92.
+                    }))
                     .child(label),
             )
             .child(
@@ -214,6 +222,92 @@ impl Desktop {
         }
         panel
     }
+    fn telemetry(&self, cx: &Context<Self>) -> Div {
+        let c = self.colors();
+        let (up, down) = self
+            .tracker
+            .as_ref()
+            .map_or((0, 0), |tracker| tracker.rates());
+        let status = self.account.snapshot.as_ref().map(|v| &v.0);
+        let amount = |n: u64| {
+            let mut n = n as f64;
+            for unit in ["B", "KB", "MB", "GB", "TB"] {
+                if n < 1024. || unit == "TB" {
+                    return if unit == "B" {
+                        format!("{n:.0} B")
+                    } else {
+                        format!("{n:.1} {unit}")
+                    };
+                }
+                n /= 1024.;
+            }
+            String::new()
+        };
+        let today = status.map_or_else(|| "—".into(), |s| amount(s.today_total_bytes));
+        let history = status.map_or_else(|| "—".into(), |s| amount(s.history_total_bytes));
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(c.soft))
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_color(rgb(c.accent)).child(format!(
+                        "↓ {}/s     ↑ {}/s",
+                        amount(down),
+                        amount(up)
+                    )))
+                    .child(
+                        self.button(
+                            "refresh",
+                            if self.account.loading {
+                                "同步中"
+                            } else {
+                                "刷新"
+                            },
+                            Command::Refresh,
+                            cx,
+                        )
+                        .py_0()
+                        .text_color(rgb(c.accent)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(format!("今日流量  {today}"))
+                    .child(format!("历史总流量  {history}")),
+            );
+        let labels = self.account.limits();
+        if !labels.is_empty() {
+            let mut row = div().flex().flex_wrap().gap_2().justify_between().text_xs();
+            for (label, warn) in labels {
+                row = row.child(
+                    div()
+                        .text_color(rgb(if warn { c.notice } else { c.muted }))
+                        .child(label),
+                )
+            }
+            panel = panel.child(row);
+        }
+        if let Some(message) = &self.account.error {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(c.notice))
+                    .child(message.clone()),
+            );
+        }
+        panel
+    }
+
     fn home_view(&self, cx: &Context<Self>) -> Div {
         let c = self.colors();
         let card = self.panel().w(px(442.));
@@ -367,18 +461,29 @@ impl Desktop {
             .child(self.input(Field::Username, cx))
             .child(self.input(Field::Password, cx))
             .child(
-                self.button(
-                    "remember",
-                    if self.remember {
-                        "☑  记住密码"
-                    } else {
-                        "☐  记住密码"
-                    },
-                    Command::Remember,
-                    cx,
-                )
-                .text_color(rgb(c.muted)),
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        self.button(
+                            "remember",
+                            if self.remember {
+                                "☑  记住密码"
+                            } else {
+                                "☐  记住密码"
+                            },
+                            Command::Remember,
+                            cx,
+                        )
+                        .text_color(rgb(c.muted)),
+                    )
+                    .child(
+                        self.button("password-change", "修改密码…", Command::ChangePassword, cx)
+                            .text_color(rgb(c.accent)),
+                    ),
             )
+            .child(self.telemetry(cx))
             .when(!p.encrypted() || p.apps().iter().any(|a| a.enabled), |d| {
                 d.child(
                     div()
@@ -400,6 +505,24 @@ impl Desktop {
         let c = self.colors();
         let mut panel = self.panel().w(px(400.));
         let button = match dialog {
+            Dialog::Password => {
+                panel = panel
+                    .child(div().text_lg().child("修改账号密码"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(c.muted))
+                            .child(format!("{} · 新密码须为 6–72 字节", self.username)),
+                    )
+                    .child(self.input(Field::Account(0), cx))
+                    .child(self.input(Field::Account(1), cx))
+                    .child(self.input(Field::Account(2), cx));
+                if self.account.changing {
+                    "提交中…"
+                } else {
+                    "确认修改"
+                }
+            }
             Dialog::Unlock(_) => {
                 panel = panel
                     .child(div().text_lg().child("解锁受保护的配置"))

@@ -109,6 +109,7 @@ impl Profile {
             host: "127.0.0.1".into(),
             port: 1080,
             username: "user".into(),
+            api_url: None,
             credential_target: None,
             connect_timeout_seconds: Some(10),
             note: None,
@@ -444,13 +445,35 @@ mod tests {
         }
     }
     #[test]
+    fn account_endpoint_is_optional() {
+        let mut server = sample().config().servers[0].clone();
+        assert!(server.api_url.is_none());
+        server.host = "::1".into();
+        assert_eq!(server.account_url().unwrap().as_str(), "http://[::1]:8080/");
+        for url in ["file:///test", "https://a:b@server", "http://server?key=x"] {
+            server.api_url = Some(url.into());
+            assert!(server.validate().is_err());
+        }
+        server.api_url = Some("https://example.org/base".into());
+        let text = toml::to_string(&server).unwrap();
+        assert_eq!(
+            toml::from_str::<ServerConfig>(&text).unwrap().api_url,
+            server.api_url
+        );
+    }
+    #[test]
     fn sealed_round_trip_and_password() {
         let mut p = sample();
+        p.body.config.servers[0].api_url = Some("https://example.org/base".into());
         p.protect("test-admin", true).unwrap();
         let text = p.encode(&KEY).unwrap();
         assert!(!text.contains("203.0.113.10") && !text.contains("test-admin"));
         assert_ne!(text, p.encode(&KEY).unwrap());
         let copy = Profile::decode(&text, "", &KEY).unwrap();
+        assert_eq!(
+            copy.config().servers[0].api_url,
+            p.config().servers[0].api_url
+        );
         assert!(copy.encrypted() && copy.verify("test-admin"));
         assert!(!copy.verify("other"));
         assert_eq!(copy.config().servers[0].host, p.config().servers[0].host);

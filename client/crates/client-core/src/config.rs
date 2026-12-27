@@ -222,6 +222,8 @@ impl AgentConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -236,6 +238,36 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    pub fn account_url(&self) -> Result<url::Url, String> {
+        let host = self.host.trim();
+        let default = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("http://[{host}]:8080")
+        } else {
+            format!("http://{host}:8080")
+        };
+        let raw = self
+            .api_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&default);
+        let error = "状态/账号服务地址须为 HTTP 或 HTTPS 地址，不能包含凭据、参数或片段";
+        let url = url::Url::parse(raw).map_err(|_| error)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !raw.contains("://")
+            || raw.contains(['\\', '\n', '\r'])
+            || url.host().is_none()
+            || url.port() == Some(0)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(error.into());
+        }
+        Ok(url)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.name.is_empty() {
             return Err("name 不能为空".into());
@@ -262,6 +294,9 @@ impl ServerConfig {
             return Err("host 包含非法字符".into());
         }
 
+        if self.api_url.is_some() {
+            self.account_url()?;
+        }
         if self.port == 0 {
             return Err("port 不能为 0".into());
         }
@@ -493,6 +528,7 @@ username = "b"
             host: "127.0.0.1".into(),
             port: 1080,
             username: "alice".into(),
+            api_url: None,
             credential_target: None,
             connect_timeout_seconds: None,
             note: None,

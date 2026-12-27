@@ -739,6 +739,9 @@ async fn proxy_relay_records_rule_and_upstream_request() {
     let mut echoed = [0u8; 4];
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"ping");
+    assert_eq!(agent.tracker.rates(), (4, 4));
+    sleep(Duration::from_millis(1100)).await;
+    assert_eq!(agent.tracker.rates(), (0, 0));
     drop(stream);
 
     let records = wait_for_records(&agent.tracker, 1).await;
@@ -746,8 +749,8 @@ async fn proxy_relay_records_rule_and_upstream_request() {
     assert_eq!(records[0].action, Action::Proxy);
     assert_eq!(records[0].server.as_deref(), Some("mock"));
     assert_eq!(records[0].state, ConnectionState::Closed);
-    assert!(records[0].bytes_up >= 4);
-    assert!(records[0].bytes_down >= 4);
+    assert_eq!(records[0].bytes_up, 4);
+    assert_eq!(records[0].bytes_down, 4);
 
     let request = timeout(Duration::from_secs(1), mock.requests.recv())
         .await

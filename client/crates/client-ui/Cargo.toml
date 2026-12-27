@@ -16,6 +16,7 @@ client-platform = { path = "../client-platform" }
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 secrecy.workspace = true
+time = { workspace = true, features = ["parsing"] }
 tokio.workspace = true
 tokio-util.workspace = true
 

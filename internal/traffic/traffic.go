@@ -499,3 +499,31 @@ type UserTrafficInfo struct {
 	StartTime     time.Time
 	LastTime      time.Time
 }
+
+// UserTotals 与持久化共享同一把锁，重试中的跨日增量也必须计入历史。
+func (tm *TrafficManager) UserTotals(ctx context.Context, id int64) (today, history int64, err error) {
+	tm.persistMu.RLock()
+	defer tm.persistMu.RUnlock()
+	date := time.Now().Format(time.DateOnly)
+	if tm.repo != nil {
+		today, history, err = tm.repo.UserTotals(ctx, id, date)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	if u := tm.GetUserTraffic(id); u != nil {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if d := u.pending[date]; d != nil {
+			today += d.TotalBytes
+		}
+		if !tm.persistEnabled && tm.repo == nil {
+			history += u.GetTotal()
+		} else {
+			for _, d := range u.pending {
+				history += d.TotalBytes
+			}
+		}
+	}
+	return
+}

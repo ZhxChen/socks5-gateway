@@ -89,6 +89,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 1080,
             username: username.into(),
+            api_url: None,
             credential_target: Some("test/target".into()),
             connect_timeout_seconds: None,
             note: None,

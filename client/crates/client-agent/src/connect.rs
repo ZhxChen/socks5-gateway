@@ -1,5 +1,4 @@
 use std::io;
-use std::sync::Arc;
 
 use client_core::{Action, Decision, Target};
 use tokio::net::TcpStream;
@@ -75,18 +74,13 @@ pub(crate) async fn open(
                 .engine
                 .server(server_name)
                 .ok_or_else(|| OpenError::MissingServer(server_name.to_string()))?;
-            let credential = context
+            let (credential, cooldowns) = context
                 .credentials
                 .get(server_name)
-                .cloned()
                 .ok_or_else(|| OpenError::MissingCredential(server_name.to_string()))?;
             let connect_timeout = server.connect_timeout(context.settings.connect_timeout);
-            let client = UpstreamClient::new(
-                server.clone(),
-                credential,
-                connect_timeout,
-                Arc::clone(&context.cooldowns),
-            );
+            let client =
+                UpstreamClient::new(server.clone(), credential, connect_timeout, cooldowns);
             client.connect(target).await.map_err(OpenError::from)
         }
         Action::Block => Err(OpenError::Blocked),

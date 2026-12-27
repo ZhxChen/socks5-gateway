@@ -109,6 +109,8 @@ impl Desktop {
                         .child(self.input(Field::Setting(Setting::Host), cx))
                         .child(self.input(Field::Setting(Setting::Port), cx))
                         .child(self.input(Field::Setting(Setting::Timeout), cx))
+                        .child(self.input(Field::Setting(Setting::ApiUrl),cx))
+                        .child(self.note("建议填写 HTTPS 地址。留空使用代理主机的 HTTP 8080 端口，账号和密码将明文传输。"))
                         .child(
                             self.note("超时范围 1–300 秒。修改地址或端口会清除已保存的代理密码。"),
                         )

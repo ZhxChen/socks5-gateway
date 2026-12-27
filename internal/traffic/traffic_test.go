@@ -166,3 +166,43 @@ func TestDailyWithoutPersistence(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 }
+
+func (r *dailyStore) UserTotals(_ context.Context, _ int64, date string) (int64, int64, error) {
+	var total int64
+	for _, d := range r.rows {
+		total += d.TotalBytes
+	}
+	return r.rows[date].TotalBytes, total, nil
+}
+
+func TestUserTotalsDuringFlush(t *testing.T) {
+	tm := NewTrafficManager(testLogger(), time.Hour, true)
+	defer tm.Close()
+	now := time.Now()
+	repo := &dailyStore{rows: make(map[string]store.TrafficDaily), fail: now.AddDate(0, 0, -1).Format(time.DateOnly)}
+	tm.SetRepository(repo)
+	u := tm.GetOrCreateUserTraffic(1, "alice", "")
+	u.record(now.AddDate(0, 0, -1), 20, 30)
+	u.record(now, 90, 10)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			tm.persistStats()
+		}
+	}()
+	check := func() {
+		today, history, err := tm.UserTotals(context.Background(), 1)
+		if today != 100 || history != 150 || err != nil {
+			t.Errorf("totals %d %d %v", today, history, err)
+		}
+	}
+	for i := 0; i < 100; i++ {
+		check()
+	}
+	wg.Wait()
+	repo.fail = ""
+	tm.FlushUserTraffic(1)
+	check()
+}

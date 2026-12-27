@@ -48,11 +48,13 @@ type UserRepository interface {
 
 // UserService 用户服务
 type UserService struct {
-	Controller *Controller
-	userRepo   UserRepository
-	authSvc    *auth.AuthService
-	logger     *slog.Logger
-	auditSvc   *audit.Service
+	// 在服务启动时绑定，凭据变化后立即吊销客户端会话。
+	RevokeClientTokens func(int64)
+	Controller         *Controller
+	userRepo           UserRepository
+	authSvc            *auth.AuthService
+	logger             *slog.Logger
+	auditSvc           *audit.Service
 }
 
 // NewUserService 创建用户服务
@@ -268,7 +270,7 @@ func (s *UserService) UpdateUser(ctx context.Context, id int64, username, passwo
 		u.Note = *note
 	}
 
-	changed, err := s.change(ctx, []int64{id}, p, func(current *store.User) {
+	changed, err := s.change(ctx, []int64{id}, p, func(current *store.User) error {
 		if username != nil {
 			current.Username = u.Username
 		}
@@ -278,11 +280,15 @@ func (s *UserService) UpdateUser(ctx context.Context, id int64, username, passwo
 		if note != nil {
 			current.Note = u.Note
 		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	u = changed[0]
+	if password != nil || username != nil {
+		s.revokeClients(id)
+	}
 
 	s.logger.Info("user updated", "id", id)
 
@@ -338,6 +344,7 @@ func (s *UserService) DisableUser(ctx context.Context, id int64) error {
 	if err := s.Controller.revoke([]int64{id}, false, func() error { return s.userRepo.UpdateStatus(ctx, id, store.UserStatusDisabled) }); err != nil {
 		return fmt.Errorf("disable user: %w", err)
 	}
+	s.revokeClients(id)
 	s.logger.Info("user disabled", "id", id)
 
 	// 记录审计日志
@@ -358,6 +365,7 @@ func (s *UserService) DeleteUser(ctx context.Context, id int64) error {
 	if err := s.Controller.revoke([]int64{id}, true, func() error { return s.userRepo.Delete(ctx, id) }); err != nil {
 		return fmt.Errorf("delete user: %w", err)
 	}
+	s.revokeClients(id)
 	s.logger.Info("user deleted", "id", id)
 
 	// 记录审计日志
@@ -389,6 +397,7 @@ func (s *UserService) BatchDisableUsers(ctx context.Context, ids []int64) error 
 	if err := s.Controller.revoke(ids, false, func() error { return s.userRepo.BatchUpdateStatus(ctx, ids, store.UserStatusDisabled) }); err != nil {
 		return fmt.Errorf("batch disable users: %w", err)
 	}
+	s.revokeClients(ids...)
 	s.logger.Info("users batch disabled", "count", len(ids))
 
 	// 记录审计日志
@@ -405,6 +414,7 @@ func (s *UserService) BatchDeleteUsers(ctx context.Context, ids []int64) error {
 	if err := s.Controller.revoke(ids, true, func() error { return s.userRepo.BatchDelete(ctx, ids) }); err != nil {
 		return fmt.Errorf("batch delete users: %w", err)
 	}
+	s.revokeClients(ids...)
 	s.logger.Info("users batch deleted", "count", len(ids))
 
 	// 记录审计日志
@@ -488,4 +498,37 @@ func (s *UserService) BatchCreateUsers(ctx context.Context, users []BatchUser) *
 	}
 
 	return result
+}
+
+func (s *UserService) revokeClients(ids ...int64) {
+	if s.RevokeClientTokens != nil {
+		for _, id := range ids {
+			s.RevokeClientTokens(id)
+		}
+	}
+}
+
+var ErrOwnPassword = errors.New("invalid password change")
+
+// ChangeOwnPassword 在事务外执行 bcrypt，事务内再次比对旧哈希，防止覆盖并发改密。
+func (s *UserService) ChangeOwnPassword(ctx context.Context, u *store.User, old, next string) (*store.User, error) {
+	if len(next) < 6 || len(next) > 72 || next == old || len(old) > 72 || !auth.CheckPassword(old, u.PasswordHash) {
+		return nil, ErrOwnPassword
+	}
+	hash, err := s.authSvc.HashPassword(next)
+	if err != nil {
+		return nil, err
+	}
+	users, err := s.change(ctx, []int64{u.ID}, Patch{}, func(current *store.User) error {
+		if !current.IsActive() || current.PasswordHash != u.PasswordHash || current.Username != u.Username {
+			return ErrOwnPassword
+		}
+		current.PasswordHash = hash
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.revokeClients(u.ID)
+	return users[0], nil
 }

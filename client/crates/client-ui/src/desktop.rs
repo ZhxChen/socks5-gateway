@@ -10,6 +10,7 @@ use std::{io::Read, path::PathBuf};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
+mod account;
 mod files;
 mod input;
 mod settings;
@@ -60,6 +61,8 @@ enum Command {
     Focus(Field),
     Power,
     Remember,
+    Refresh,
+    ChangePassword,
     Confirm,
     Cancel,
     Edit(Edit),
@@ -74,13 +77,17 @@ enum Field {
     Username,
     Password,
     Admin,
+    Account(usize),
     Setting(Setting),
 }
 impl Field {
     fn sensitive(self) -> bool {
         matches!(
             self,
-            Self::Password | Self::Admin | Self::Setting(Setting::Pin | Setting::Repeat)
+            Self::Password
+                | Self::Account(_)
+                | Self::Admin
+                | Self::Setting(Setting::Pin | Setting::Repeat)
         )
     }
 }
@@ -92,11 +99,13 @@ enum Change {
     Import(String, String),
 }
 enum Dialog {
+    Password,
     Unlock(&'static str),
     Change(Change),
 }
 
 struct Desktop {
+    account: account::AccountState,
     focus: FocusHandle,
     store: Option<ProfileStore<Dpapi>>,
     profile: Option<Profile>,
@@ -147,6 +156,7 @@ impl Desktop {
             .ok()
         });
         let mut app = Self {
+            account: Default::default(),
             focus,
             store,
             profile: None,
@@ -182,6 +192,7 @@ impl Desktop {
         } else {
             app.message = "无法打开本地配置目录。".into()
         }
+        app.watch_account(cx);
         app
     }
 
@@ -198,6 +209,7 @@ impl Desktop {
 
     fn activate(&mut self, profile: Profile) {
         self.home();
+        self.account.reset();
         self.profile = Some(profile);
         self.username.clear();
         self.password.clear();
@@ -210,6 +222,7 @@ impl Desktop {
                 Ok(Some(user)) => {
                     self.password.clone_from(user.secret.expose_secret());
                     self.remember = true;
+                    self.account.poll = true;
                 }
                 Ok(None) => {}
                 Err(_) => self.message = "无法读取已保存的密码，请重新输入。".into(),
@@ -220,10 +233,30 @@ impl Desktop {
     fn request_change(&mut self, change: Change) {
         let updating = match &change {
             Change::Import(text, name) => match Profile::decode(text, name, KEY) {
-                Ok(p) => self
-                    .store
-                    .as_ref()
-                    .is_some_and(|s| s.entries().iter().any(|e| e.profile_id == p.id)),
+                Ok(p) => {
+                    let existing = self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.entries().iter().find(|e| e.profile_id == p.id));
+                    // 导入文件不能借同一配置编号将旧密码重定向到新的账号服务。
+                    if existing.is_some_and(|e| !e.username.is_empty())
+                        && p.config().servers.iter().any(|server| {
+                            server.api_url.is_some()
+                                && !self.profile.as_ref().is_some_and(|old| {
+                                    old.id == p.id
+                                        && old.config().servers.iter().any(|prev| {
+                                            prev.name == server.name
+                                                && prev.account_url() == server.account_url()
+                                        })
+                                })
+                        })
+                    {
+                        self.message =
+                            "请先切换至原配置，在代理服务中确认账号地址后再导入。".into();
+                        return;
+                    }
+                    existing.is_some()
+                }
                 Err(_) => {
                     self.message = "无法导入，请检查文件内容和发行版本。".into();
                     return;
@@ -269,6 +302,7 @@ impl Desktop {
                 if was_active && removed {
                     let next = store.active();
                     self.home();
+                    self.account.reset();
                     self.profile = None;
                     self.password.clear();
                     self.username.clear();
@@ -433,27 +467,11 @@ impl Desktop {
         }
         let token = CancellationToken::new();
         self.tracker = Some(agent.tracker());
-        let refresh = token.clone();
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(1))
-                .await;
-            if refresh.is_cancelled()
-                || this
-                    .update(cx, |app, cx| {
-                        if app.page == Some(LOGS) {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-            {
-                break;
-            }
-        })
-        .detach();
+        self.account.credentials = Some(agent.credentials());
         let task = runtime.spawn(agent.run(token.clone()));
         self.running = Some(token);
         self.home();
+        self.refresh_account(cx);
         cx.spawn(async move |this, cx| {
             let success = matches!(task.await, Ok(Ok(())));
             let _ = this.update(cx, |app, cx| {
@@ -461,6 +479,7 @@ impl Desktop {
                     token.cancel();
                 }
                 app.tracker = None;
+                app.account.credentials = None;
                 let next = app.after_stop.take();
                 if !success {
                     app.message = "代理已停止，请检查本地运行环境。".into()
@@ -474,7 +493,8 @@ impl Desktop {
     }
 
     fn handle(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picking
+        if self.account.changing
+            || self.picking
             || self
                 .running
                 .as_ref()
@@ -487,7 +507,7 @@ impl Desktop {
                 cmd,
                 Command::Confirm
                     | Command::Cancel
-                    | Command::Focus(Field::Admin)
+                    | Command::Focus(Field::Admin | Field::Account(_))
                     | Command::ClearPassword
             )
         {
@@ -523,11 +543,23 @@ impl Desktop {
                 }
             }
             Command::Cancel => {
+                self.account.fields = Default::default();
                 self.dialog = None;
                 self.admin.clear();
                 self.set_field(None)
             }
+            Command::Refresh => self.refresh_account(cx),
+            Command::ChangePassword => {
+                if self.username.trim().is_empty() {
+                    self.message = "请先填写用户名".into()
+                } else {
+                    self.dialog = Some(Dialog::Password);
+                    self.account.fields = Default::default();
+                    self.set_field(Some(Field::Account(0)));
+                }
+            }
             Command::Confirm => match self.dialog.take() {
+                Some(Dialog::Password) => self.change_password(cx),
                 Some(Dialog::Unlock(page)) => {
                     if self.profile.as_ref().is_some_and(|p| p.verify(&self.admin)) {
                         self.unlocked = true;
@@ -557,7 +589,9 @@ impl Desktop {
                 }
             }
             Command::Focus(field) => {
-                if self.running.is_none() || matches!(field, Field::Admin | Field::Setting(_)) {
+                if self.running.is_none()
+                    || matches!(field, Field::Admin | Field::Account(_) | Field::Setting(_))
+                {
                     self.set_field(Some(field))
                 }
             }

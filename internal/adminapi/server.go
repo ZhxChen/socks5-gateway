@@ -47,6 +47,14 @@ func (s *Server) SetupWithServices(
 	userRepo store.UserRepository,
 ) {
 	apiMux := http.NewServeMux()
+	if userService != nil && userRepo != nil {
+		clients := &clientAPI{users: userService, repo: userRepo, traffic: trafficManager, sessions: sessionManager, logger: s.logger, tokens: make(map[string]clientSession), attempts: make(map[string]attemptWindow)}
+		if auditRepo != nil {
+			clients.auditRepo = auditRepo
+		}
+		userService.RevokeClientTokens = clients.revoke
+		s.mux.Handle("/api/client/v1/", http.StripPrefix("/api/client/v1", clients.routes()))
+	}
 
 	// 实例化 handlers
 	userHandler := NewUserHandler(userService, s.logger)
