@@ -3,6 +3,9 @@ package adminapi
 import (
 	"encoding/json"
 	"net/http"
+
+	"socks5proxy/internal/store"
+	"socks5proxy/internal/user"
 )
 
 const maxJSONBodyBytes int64 = 1 << 20
@@ -41,18 +44,21 @@ type PaginationResponse struct {
 
 // 用户相关请求和响应
 type CreateUserRequest struct {
-	Username string `json:"username" binding:"required"`
-	Password string `json:"password" binding:"required"`
-	Note     string `json:"note"`
+	Controls user.Patch `json:"controls"`
+	Username string     `json:"username" binding:"required"`
+	Password string     `json:"password" binding:"required"`
+	Note     string     `json:"note"`
 }
 
 type UpdateUserRequest struct {
-	Username *string `json:"username"`
-	Password *string `json:"password"`
-	Note     *string `json:"note"`
+	Controls user.Patch `json:"controls"`
+	Username *string    `json:"username"`
+	Password *string    `json:"password"`
+	Note     *string    `json:"note"`
 }
 
 type UserResponse struct {
+	store.Controls
 	ID        int64  `json:"id"`
 	Username  string `json:"username"`
 	Status    string `json:"status"`

@@ -33,6 +33,9 @@ type SessionChecker interface {
 
 // AuthService 认证服务
 type AuthService struct {
+	Policy interface {
+		Check(context.Context, *store.User) error
+	}
 	userRepo       UserRepository
 	logger         *slog.Logger
 	auditSvc       *audit.Service
@@ -110,6 +113,14 @@ func (s *AuthService) AuthenticateProxyUser(ctx context.Context, username, passw
 		return nil, ErrInvalidPassword
 	}
 
+	if s.Policy != nil {
+		if err := s.Policy.Check(ctx, u); err != nil {
+			if s.auditSvc != nil {
+				_ = s.auditSvc.LogAuthFailed(ctx, username, remoteAddr, "access policy")
+			}
+			return nil, err
+		}
+	}
 	// 单 IP 绑定检查：同一用户同时只允许一个源 IP 使用代理
 	if s.sessionChecker != nil {
 		remoteIP := extractIP(remoteAddr)

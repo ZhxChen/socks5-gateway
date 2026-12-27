@@ -4,6 +4,7 @@ import "time"
 
 // User 用户实体
 type User struct {
+	Controls
 	ID           int64
 	Username     string
 	PasswordHash string

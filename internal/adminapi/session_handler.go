@@ -16,6 +16,7 @@ import (
 
 // SessionHandler 会话和流量处理器
 type SessionHandler struct {
+	liveControls   func(int64) store.Controls
 	sessionManager *session.SessionManager
 	trafficManager *traffic.TrafficManager
 	repo           store.TrafficRepository
@@ -202,16 +203,17 @@ func (h *SessionHandler) handleGetSessionStats(w http.ResponseWriter, r *http.Re
 }
 
 type RealtimeTrafficResponse struct {
-	UserID             int64   `json:"user_id"`
-	Username           string  `json:"username"`
-	Note               string  `json:"note"`
-	ActiveConns        int64   `json:"active_conns"`
-	InboundRate        float64 `json:"inbound_rate"`
-	OutboundRate       float64 `json:"outbound_rate"`
-	TotalRate          float64 `json:"total_rate"`
-	TodayDownloadBytes int64   `json:"today_download_bytes"`
-	TodayUploadBytes   int64   `json:"today_upload_bytes"`
-	TodayTotalBytes    int64   `json:"today_total_bytes"`
+	Limits             []string `json:"limits"`
+	UserID             int64    `json:"user_id"`
+	Username           string   `json:"username"`
+	Note               string   `json:"note"`
+	ActiveConns        int64    `json:"active_conns"`
+	InboundRate        float64  `json:"inbound_rate"`
+	OutboundRate       float64  `json:"outbound_rate"`
+	TotalRate          float64  `json:"total_rate"`
+	TodayDownloadBytes int64    `json:"today_download_bytes"`
+	TodayUploadBytes   int64    `json:"today_upload_bytes"`
+	TodayTotalBytes    int64    `json:"today_total_bytes"`
 }
 
 func (h *SessionHandler) handleGetRealtimeTraffic(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +239,27 @@ func (h *SessionHandler) handleGetRealtimeTraffic(w http.ResponseWriter, r *http
 		}
 		down += d.DownloadBytes
 		up += d.UploadBytes
+		var limits []string
+		if h.liveControls != nil {
+			account := h.liveControls(id)
+			if account.Remaining != nil {
+				limits = append(limits, "时长")
+			}
+			if account.Expires != nil {
+				limits = append(limits, "到期")
+			}
+			if account.Quota != nil {
+				limits = append(limits, "流量")
+			}
+			if account.Download != nil || account.Upload != nil {
+				limits = append(limits, "限速")
+			}
+			if account.TemplateID != nil {
+				limits = append(limits, "时段")
+			}
+		}
 		users = append(users, RealtimeTrafficResponse{
+			Limits: limits,
 			UserID: id, Username: u.Username, Note: u.Note, ActiveConns: u.ActiveConns,
 			InboundRate: stats.InboundRate, OutboundRate: stats.OutboundRate, TotalRate: stats.TotalRate,
 			TodayDownloadBytes: d.DownloadBytes, TodayUploadBytes: d.UploadBytes, TodayTotalBytes: d.TotalBytes,

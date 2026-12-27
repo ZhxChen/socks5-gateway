@@ -52,6 +52,9 @@ func (s *Server) SetupWithServices(
 	userHandler := NewUserHandler(userService, s.logger)
 	batchHandler := NewBatchHandler(userService, s.logger)
 	sessionHandler := NewSessionHandler(sessionManager, trafficManager, trafficRepo, sessionRepo, userRepo, auditSvc, s.logger)
+	if userService != nil && userService.Controller != nil {
+		sessionHandler.liveControls = userService.Controller.LiveControls
+	}
 	auditHandler := NewAuditHandler(auditSvc, userRepo, s.logger)
 	if auditRepo != nil {
 		auditHandler.SetRepository(auditRepo)
@@ -63,6 +66,9 @@ func (s *Server) SetupWithServices(
 		// 绑定 /users/ 子路径
 		userHandler.handleUserDetail(w, r)
 	})
+
+	apiMux.HandleFunc("/time-window-templates", userHandler.templates)
+	apiMux.HandleFunc("/time-window-templates/", userHandler.templates)
 
 	// 批量操作路由
 	apiMux.Handle("/batch/users/", http.StripPrefix("/batch", batchHandler))

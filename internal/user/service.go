@@ -24,6 +24,11 @@ var (
 
 // UserRepository 用户仓储接口
 type UserRepository interface {
+	Windows(context.Context) ([]*store.Window, error)
+	Window(context.Context, int64) (*store.Window, error)
+	SaveWindow(context.Context, *store.Window, bool) error
+	SaveUsage(context.Context, int64, store.Controls) error
+	ChangeControls(context.Context, []int64, func(*store.User) error) ([]*store.User, error)
 	Create(ctx context.Context, u *store.User) error
 	GetByID(ctx context.Context, id int64) (*store.User, error)
 	GetByUsername(ctx context.Context, username string) (*store.User, error)
@@ -43,18 +48,20 @@ type UserRepository interface {
 
 // UserService 用户服务
 type UserService struct {
-	userRepo UserRepository
-	authSvc  *auth.AuthService
-	logger   *slog.Logger
-	auditSvc *audit.Service
+	Controller *Controller
+	userRepo   UserRepository
+	authSvc    *auth.AuthService
+	logger     *slog.Logger
+	auditSvc   *audit.Service
 }
 
 // NewUserService 创建用户服务
 func NewUserService(userRepo UserRepository, authSvc *auth.AuthService, logger *slog.Logger) *UserService {
 	return &UserService{
-		userRepo: userRepo,
-		authSvc:  authSvc,
-		logger:   logger,
+		Controller: newController(userRepo, logger),
+		userRepo:   userRepo,
+		authSvc:    authSvc,
+		logger:     logger,
 	}
 }
 
@@ -86,7 +93,7 @@ func validatePassword(password string) error {
 	if password == "" {
 		return ErrPasswordRequired
 	}
-	if len(password) > 200 {
+	if len(password) > 72 {
 		return ErrPasswordTooLong
 	}
 	return nil
@@ -94,22 +101,38 @@ func validatePassword(password string) error {
 
 // CreateUser 创建用户
 func (s *UserService) CreateUser(ctx context.Context, username, password, note string) (*store.User, error) {
+	return s.CreateControlled(ctx, username, password, note, Patch{})
+}
+
+func (s *UserService) ValidateCreate(ctx context.Context, username, password string, p Patch) error {
 	if err := validateUsername(username); err != nil {
-		return nil, err
+		return err
 	}
 	if err := validatePassword(password); err != nil {
-		return nil, err
+		return err
 	}
-
-	// 检查用户名是否已存在
+	if err := p.Apply(&store.Controls{}); err != nil {
+		return err
+	}
+	if p.Window.Mode == "set" {
+		if _, err := s.Window(ctx, *p.Window.Value); err != nil {
+			return fmt.Errorf("%w: 模板不存在", ErrControls)
+		}
+	}
 	exists, err := s.userRepo.ExistsByUsername(ctx, username)
 	if err != nil {
-		return nil, fmt.Errorf("check user exists: %w", err)
+		return err
 	}
 	if exists {
-		return nil, ErrUserExists
+		return ErrUserExists
 	}
+	return nil
+}
 
+func (s *UserService) CreateControlled(ctx context.Context, username, password, note string, p Patch) (*store.User, error) {
+	if err := s.ValidateCreate(ctx, username, password, p); err != nil {
+		return nil, err
+	}
 	// 哈希密码
 	passwordHash, err := s.authSvc.HashPassword(password)
 	if err != nil {
@@ -123,6 +146,9 @@ func (s *UserService) CreateUser(ctx context.Context, username, password, note s
 		Note:         note,
 	}
 
+	if err := p.Apply(&u.Controls); err != nil {
+		return nil, err
+	}
 	if err := s.userRepo.Create(ctx, u); err != nil {
 		return nil, fmt.Errorf("create user: %w", err)
 	}
@@ -147,6 +173,7 @@ func (s *UserService) GetUser(ctx context.Context, id int64) (*store.User, error
 	if u == nil {
 		return nil, ErrUserNotFound
 	}
+	s.Controller.overlay(u)
 	return u, nil
 }
 
@@ -193,11 +220,14 @@ func (s *UserService) ListUsers(ctx context.Context, page int, pageSize int, sta
 		users = filtered
 	}
 
+	for _, u := range users {
+		s.Controller.overlay(u)
+	}
 	return users, total, nil
 }
 
 // UpdateUser 更新用户
-func (s *UserService) UpdateUser(ctx context.Context, id int64, username, password *string, note *string) (*store.User, error) {
+func (s *UserService) UpdateUser(ctx context.Context, id int64, username, password *string, note *string, p Patch) (*store.User, error) {
 	u, err := s.GetUser(ctx, id)
 	if err != nil {
 		return nil, err
@@ -238,15 +268,30 @@ func (s *UserService) UpdateUser(ctx context.Context, id int64, username, passwo
 		u.Note = *note
 	}
 
-	if err := s.userRepo.Update(ctx, u); err != nil {
-		return nil, fmt.Errorf("update user: %w", err)
+	changed, err := s.change(ctx, []int64{id}, p, func(current *store.User) {
+		if username != nil {
+			current.Username = u.Username
+		}
+		if password != nil {
+			current.PasswordHash = u.PasswordHash
+		}
+		if note != nil {
+			current.Note = u.Note
+		}
+	})
+	if err != nil {
+		return nil, err
 	}
+	u = changed[0]
 
 	s.logger.Info("user updated", "id", id)
 
 	// 记录审计日志
 	if s.auditSvc != nil {
 		var changedFields []string
+		if p != (Patch{}) {
+			changedFields = append(changedFields, "controls")
+		}
 		if username != nil {
 			changedFields = append(changedFields, "username")
 		}
@@ -290,7 +335,7 @@ func (s *UserService) DisableUser(ctx context.Context, id int64) error {
 		return err
 	}
 
-	if err := s.userRepo.UpdateStatus(ctx, id, store.UserStatusDisabled); err != nil {
+	if err := s.Controller.revoke([]int64{id}, false, func() error { return s.userRepo.UpdateStatus(ctx, id, store.UserStatusDisabled) }); err != nil {
 		return fmt.Errorf("disable user: %w", err)
 	}
 	s.logger.Info("user disabled", "id", id)
@@ -310,7 +355,7 @@ func (s *UserService) DeleteUser(ctx context.Context, id int64) error {
 		return err
 	}
 
-	if err := s.userRepo.Delete(ctx, id); err != nil {
+	if err := s.Controller.revoke([]int64{id}, true, func() error { return s.userRepo.Delete(ctx, id) }); err != nil {
 		return fmt.Errorf("delete user: %w", err)
 	}
 	s.logger.Info("user deleted", "id", id)
@@ -341,7 +386,7 @@ func (s *UserService) BatchEnableUsers(ctx context.Context, ids []int64) error {
 
 // BatchDisableUsers 批量禁用用户
 func (s *UserService) BatchDisableUsers(ctx context.Context, ids []int64) error {
-	if err := s.userRepo.BatchUpdateStatus(ctx, ids, store.UserStatusDisabled); err != nil {
+	if err := s.Controller.revoke(ids, false, func() error { return s.userRepo.BatchUpdateStatus(ctx, ids, store.UserStatusDisabled) }); err != nil {
 		return fmt.Errorf("batch disable users: %w", err)
 	}
 	s.logger.Info("users batch disabled", "count", len(ids))
@@ -357,7 +402,7 @@ func (s *UserService) BatchDisableUsers(ctx context.Context, ids []int64) error 
 
 // BatchDeleteUsers 批量删除用户
 func (s *UserService) BatchDeleteUsers(ctx context.Context, ids []int64) error {
-	if err := s.userRepo.BatchDelete(ctx, ids); err != nil {
+	if err := s.Controller.revoke(ids, true, func() error { return s.userRepo.BatchDelete(ctx, ids) }); err != nil {
 		return fmt.Errorf("batch delete users: %w", err)
 	}
 	s.logger.Info("users batch deleted", "count", len(ids))

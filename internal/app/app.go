@@ -89,6 +89,8 @@ func New(cfg config.Config) (*App, error) {
 
 	// 注入会话管理器为 IP 绑定检查器（防止同账号多终端共用）
 	authService.SetSessionChecker(sessionManager)
+	userService.Controller.Kicker = sessionManager
+	authService.Policy = userService.Controller
 
 	// 初始化流量仓储
 	var trafficRepo store.TrafficRepository
@@ -107,7 +109,7 @@ func New(cfg config.Config) (*App, error) {
 	}
 
 	// 创建代理服务器（使用数据库认证）
-	p, err := proxy.NewWithAuth(cfg.Proxy.Listen, logger, authService, sessionManager, trafficManager)
+	p, err := proxy.NewWithAuth(cfg.Proxy.Listen, logger, authService, sessionManager, trafficManager, userService.Controller)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init proxy server: %w", err)
@@ -137,6 +139,8 @@ func (a *App) Run(ctx context.Context) error {
 
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); a.userService.Controller.Run(runCtx) }()
 
 	wg.Add(1)
 	go func() {
@@ -176,10 +180,13 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	wg.Wait()
-	return nil
+	return a.Close()
 }
 
 func (a *App) Close() error {
+	if a.userService != nil {
+		a.userService.Controller.Shutdown()
+	}
 	if a.sessionManager != nil {
 		a.sessionManager.Close()
 	}

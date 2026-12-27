@@ -54,9 +54,10 @@ func (r *UserRepo) Create(ctx context.Context, u *User) error {
 	u.UpdatedAt = now
 
 	result, err := r.db.ExecContext(ctx, `
-		INSERT INTO users (username, password_hash, status, note, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, u.Username, u.PasswordHash, u.Status, u.Note, u.CreatedAt, u.UpdatedAt)
+		INSERT INTO users (username, password_hash, status, note, created_at, updated_at,
+		remaining_duration_seconds,expires_at,traffic_quota_bytes,rate_limit_download_bps,rate_limit_upload_bps,time_window_template_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, u.Username, u.PasswordHash, u.Status, u.Note, u.CreatedAt, u.UpdatedAt, u.Remaining, u.Expires, u.Quota, u.Download, u.Upload, u.TemplateID)
 	if err != nil {
 		return fmt.Errorf("create user: %w", err)
 	}
@@ -72,21 +73,18 @@ func (r *UserRepo) Create(ctx context.Context, u *User) error {
 
 // GetByID 根据ID获取用户
 func (r *UserRepo) GetByID(ctx context.Context, id int64) (*User, error) {
-	return r.getByQuery(ctx, "SELECT id, username, password_hash, status, note, created_at, updated_at FROM users WHERE id = ?", id)
+	return r.getByQuery(ctx, "SELECT "+userFields+" FROM users WHERE id = ?", id)
 }
 
 // GetByUsername 根据用户名获取用户
 func (r *UserRepo) GetByUsername(ctx context.Context, username string) (*User, error) {
-	return r.getByQuery(ctx, "SELECT id, username, password_hash, status, note, created_at, updated_at FROM users WHERE username = ?", username)
+	return r.getByQuery(ctx, "SELECT "+userFields+" FROM users WHERE username = ?", username)
 }
 
 // getByQuery 通过查询获取单个用户
 func (r *UserRepo) getByQuery(ctx context.Context, query string, args ...interface{}) (*User, error) {
 	var u User
-	err := r.db.QueryRowContext(ctx, query, args...).Scan(
-		&u.ID, &u.Username, &u.PasswordHash, &u.Status,
-		&u.Note, &u.CreatedAt, &u.UpdatedAt,
-	)
+	err := scanUser(r.db.QueryRowContext(ctx, query, args...), &u)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -142,7 +140,7 @@ func (r *UserRepo) Delete(ctx context.Context, id int64) error {
 // List 列出用户
 func (r *UserRepo) List(ctx context.Context, offset, limit int) ([]*User, error) {
 	return r.listByQuery(ctx, `
-		SELECT id, username, password_hash, status, note, created_at, updated_at
+		SELECT `+userFields+`
 		FROM users ORDER BY id LIMIT ? OFFSET ?
 	`, limit, offset)
 }
@@ -150,7 +148,7 @@ func (r *UserRepo) List(ctx context.Context, offset, limit int) ([]*User, error)
 // ListByStatus 按状态列出用户
 func (r *UserRepo) ListByStatus(ctx context.Context, status string, offset, limit int) ([]*User, error) {
 	return r.listByQuery(ctx, `
-		SELECT id, username, password_hash, status, note, created_at, updated_at
+		SELECT `+userFields+`
 		FROM users WHERE status = ? ORDER BY id LIMIT ? OFFSET ?
 	`, status, limit, offset)
 }
@@ -166,8 +164,7 @@ func (r *UserRepo) listByQuery(ctx context.Context, query string, args ...interf
 	var users []*User
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Status,
-			&u.Note, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if err := scanUser(rows, &u); err != nil {
 			return nil, fmt.Errorf("scan user: %w", err)
 		}
 		users = append(users, &u)

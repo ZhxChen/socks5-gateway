@@ -14,6 +14,7 @@ import (
 	"socks5proxy/internal/auth"
 	"socks5proxy/internal/session"
 	"socks5proxy/internal/traffic"
+	"socks5proxy/internal/user"
 )
 
 // 类型化 context key，避免字符串碰撞
@@ -37,7 +38,7 @@ type Server struct {
 }
 
 // NewWithAuth 创建使用数据库认证的代理服务器
-func NewWithAuth(listenAddr string, logger *slog.Logger, authService *auth.AuthService, sessionManager *session.SessionManager, trafficManager *traffic.TrafficManager) (*Server, error) {
+func NewWithAuth(listenAddr string, logger *slog.Logger, authService *auth.AuthService, sessionManager *session.SessionManager, trafficManager *traffic.TrafficManager, controller *user.Controller) (*Server, error) {
 	s := &Server{
 		listenAddr:     listenAddr,
 		logger:         logger,
@@ -51,6 +52,7 @@ func NewWithAuth(listenAddr string, logger *slog.Logger, authService *auth.AuthS
 	}
 
 	connHandler := &connectHandler{
+		controller:     controller,
 		sessionManager: sessionManager,
 		trafficManager: trafficManager,
 		logger:         logger,
@@ -164,6 +166,7 @@ func (r *allowConnectRule) Allow(ctx context.Context, req *socks5.Request) (cont
 
 // connectHandler CONNECT 处理器
 type connectHandler struct {
+	controller     *user.Controller
 	sessionManager *session.SessionManager
 	trafficManager *traffic.TrafficManager
 	logger         *slog.Logger
@@ -197,6 +200,9 @@ func (m *connectHandler) Handle(ctx context.Context, writer io.Writer, req *sock
 		remoteAddr, _ = ctx.Value(remoteAddrKey{}).(string)
 	}
 
+	if m.controller != nil && userID == 0 {
+		return statute.ErrUserAuthFailed
+	}
 	clientConn, ok := writer.(net.Conn)
 	if !ok {
 		return fmt.Errorf("writer is not a net.Conn")
@@ -210,10 +216,11 @@ func (m *connectHandler) Handle(ctx context.Context, writer io.Writer, req *sock
 	// 获取或创建聚合会话（同用户+同源IP 复用同一会话）
 	var sessionID string
 	var registration *session.Connection
+	var lease *user.Lease
+	var cancel context.CancelFunc
 	if userID != 0 && m.sessionManager != nil {
 		sess := m.sessionManager.GetOrCreateSession(userID, username, userNote, remoteAddr)
 		sessionID = sess.ID
-		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
 		registration = m.sessionManager.RegisterConn(sess, clientConn, cancel)
@@ -221,6 +228,15 @@ func (m *connectHandler) Handle(ctx context.Context, writer io.Writer, req *sock
 			return net.ErrClosed
 		}
 		defer m.sessionManager.UnregisterConn(registration)
+		if m.controller != nil {
+			var err error
+			lease, err = m.controller.Connect(ctx, userID)
+			if err != nil {
+				_ = socks5.SendReply(writer, statute.RepHostUnreachable, nil)
+				return err
+			}
+			defer lease.Close()
+		}
 	}
 
 	m.logger.Debug("socks5 connect started",
@@ -248,6 +264,13 @@ func (m *connectHandler) Handle(ctx context.Context, writer io.Writer, req *sock
 		return net.ErrClosed
 	}
 
+	if lease != nil {
+		tc, ok := targetConn.(*TrafficConn)
+		if !ok {
+			return fmt.Errorf("missing traffic control wrapper")
+		}
+		tc.ctx, tc.lease = ctx, lease
+	}
 	// 发送成功响应
 	if err := socks5.SendReply(writer, statute.RepSuccess, targetConn.LocalAddr()); err != nil {
 		return fmt.Errorf("failed to send reply: %w", err)
@@ -264,6 +287,12 @@ func (m *connectHandler) Handle(ctx context.Context, writer io.Writer, req *sock
 		errCh <- err
 	}()
 
+	<-errCh
+	if cancel != nil {
+		cancel()
+	}
+	_ = clientConn.Close()
+	_ = targetConn.Close()
 	<-errCh
 	return nil
 }

@@ -130,6 +130,10 @@ export default {
                     key: 'today_total_bytes',
                     label: '今日总流量',
                     render: row => formatBytes(row.today_total_bytes)
+                },
+                {
+                    key: 'limits', label: '生效限制',
+                    render: row => this.escapeHtml(row.limits?.join(' · ') || '不限')
                 }
             ]
         });

@@ -19,6 +19,8 @@ func Open(dsn string) (*DB, error) {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
+	// SQLite 的外键开关按连接生效，复用同一连接保证迁移与业务事务一致。
+	db.SetMaxOpenConns(1)
 	if err := db.Ping(); err != nil {
 		return nil, fmt.Errorf("ping database: %w", err)
 	}

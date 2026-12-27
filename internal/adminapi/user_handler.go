@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -37,13 +38,14 @@ func (h *UserHandler) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, err := h.userService.CreateUser(context.Background(), req.Username, req.Password, req.Note)
+	u, err := h.userService.CreateControlled(r.Context(), req.Username, req.Password, req.Note, req.Controls)
 	if err != nil {
 		h.handleError(w, err)
 		return
 	}
 
 	writeCreated(w, UserResponse{
+		Controls:  u.Controls,
 		ID:        u.ID,
 		Username:  u.Username,
 		Status:    u.Status,
@@ -74,6 +76,7 @@ func (h *UserHandler) handleGetUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeSuccess(w, UserResponse{
+		Controls:  u.Controls,
 		ID:        u.ID,
 		Username:  u.Username,
 		Status:    u.Status,
@@ -118,6 +121,7 @@ func (h *UserHandler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	var userResponses []UserResponse
 	for _, u := range users {
 		userResponses = append(userResponses, UserResponse{
+			Controls:  u.Controls,
 			ID:        u.ID,
 			Username:  u.Username,
 			Status:    u.Status,
@@ -163,13 +167,14 @@ func (h *UserHandler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		password = req.Password
 	}
 
-	u, err := h.userService.UpdateUser(context.Background(), id, username, password, req.Note)
+	u, err := h.userService.UpdateUser(context.Background(), id, username, password, req.Note, req.Controls)
 	if err != nil {
 		h.handleError(w, err)
 		return
 	}
 
 	writeSuccess(w, UserResponse{
+		Controls:  u.Controls,
 		ID:        u.ID,
 		Username:  u.Username,
 		Status:    u.Status,
@@ -247,6 +252,10 @@ func (h *UserHandler) handleDisableUser(w http.ResponseWriter, r *http.Request) 
 
 // handleError 处理错误
 func (h *UserHandler) handleError(w http.ResponseWriter, err error) {
+	if errors.Is(err, user.ErrControls) {
+		writeError(w, 400, "invalid_controls", err.Error())
+		return
+	}
 	switch err {
 	case user.ErrUsernameRequired:
 		writeError(w, http.StatusBadRequest, "invalid_request", "username is required")

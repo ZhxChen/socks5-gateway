@@ -36,6 +36,7 @@ export class ApiClient {
             ...options.headers
         };
 
+        if (options.body instanceof FormData) delete headers['Content-Type'];
         const token = this.getToken();
         if (token) {
             headers.Authorization = `Bearer ${token}`;
@@ -52,6 +53,7 @@ export class ApiClient {
                 throw new Error('认证失败，请重新登录');
             }
 
+            if (response.ok && options.download) return response.blob();
             const text = await response.text();
             let data;
 
@@ -126,7 +128,20 @@ export class ApiClient {
     enableUser(userId) { return this.post(`/users/${userId}/enable`); }
     disableUser(userId) { return this.post(`/users/${userId}/disable`); }
 
-    batchImportUsers(csv) { return this.post('/batch/users/import', { csv }); }
+    batchImportUsers(file, skip, preview) {
+        const body = new FormData();
+        body.append('file', file);
+        body.append('skip_example', String(skip));
+        body.append('preview', String(preview));
+        return this.request('/batch/users/import', { method: 'POST', body });
+    }
+    importTemplate() { return this.request('/batch/users/import-template', { download: true }); }
+    batchControls(user_ids, controls) { return this.post('/batch/users/controls', { user_ids, controls }); }
+    windows() { return this.get('/time-window-templates'); }
+    saveWindow(id, data) {
+        return id ? this.patch('/time-window-templates/' + id, data) : this.post('/time-window-templates', data);
+    }
+    deleteWindow(id) { return this.delete('/time-window-templates/' + id); }
     batchEnableUsers(userIds) { return this.post('/batch/users/enable', { user_ids: userIds }); }
     batchDisableUsers(userIds) { return this.post('/batch/users/disable', { user_ids: userIds }); }
     batchDeleteUsers(userIds) { return this.post('/batch/users/delete', { user_ids: userIds }); }
