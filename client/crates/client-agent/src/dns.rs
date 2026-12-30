@@ -153,6 +153,7 @@ pub(crate) fn reflect(p: Packet, b: &mut [u8], answer: &[u8]) -> Option<usize> {
     p.reflect_from_relay(packet, p.dst.port());
     packet[udp + 2..udp + 4].copy_from_slice(&p.src.port().to_be_bytes());
     packet[udp + 4..udp + 6].copy_from_slice(&udp_len.to_be_bytes());
+    packet[udp + 6..udp + 8].fill(0);
     packet[udp + 8..].copy_from_slice(answer);
     Some(len)
 }
@@ -225,6 +226,20 @@ pub(crate) fn addresses(b: &[u8], host: &str, kind: u16, id: u16) -> Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reflect_clears_query_checksum() {
+        let mut packet = [0u8; 40];
+        packet[0] = 0x45;
+        packet[3] = 40;
+        packet[9] = 17;
+        packet[23] = 53;
+        packet[25] = 20;
+        packet[26..28].copy_from_slice(&[0xab, 0xcd]);
+        let p = Packet::parse(&packet).unwrap();
+        reflect(p, &mut packet, &[0; 12]).unwrap();
+        assert_eq!(&packet[26..28], &[0, 0]);
+    }
+
     #[test]
     fn excludes_proxy_and_api_hosts() {
         let config = client_core::ClientConfig::parse_str(

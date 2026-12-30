@@ -70,8 +70,8 @@ impl Engine {
         self.evaluate(context).decision
     }
 
-    /// 系统 DNS 查询看不到真正的应用，只允许明确的全局直连域名例外。
-    /// 应用自发查询还可证明所有可能端口均直连。未知 IP 和端口不能排除前置规则。
+    /// 系统 DNS 看不到真正的应用，未知的应用和端口不能排除前置代理或阻断规则。
+    /// 仅凭 IP 才能命中的规则留到建连时判断。
     pub fn direct_dns(&self, host: &str, app: Option<&AppIdentity>) -> bool {
         for r in self.rules.iter().filter(|r| r.enabled) {
             if app.is_some() && r.check_app(app).is_err() {
@@ -79,20 +79,17 @@ impl Engine {
             }
             let hit = r.domains.iter().any(|p| wildcard_match(p, host));
             let any = r.domains.is_empty() && r.ips.is_empty();
-            if !any && !hit && r.ips.is_empty() {
-                continue;
-            }
-            if app.is_none() && (!r.apps.is_empty() || !r.ports.is_empty() || (!hit && !any)) {
+            if !hit && !any {
                 continue;
             }
             if r.action != Action::Direct {
                 return false;
             }
-            if r.ports.is_empty() && (hit || any) {
-                return app.is_some() || hit;
+            if r.ports.is_empty() && (app.is_some() || r.apps.is_empty()) {
+                return true;
             }
         }
-        app.is_some() && self.default_action == Action::Direct
+        self.default_action == Action::Direct
     }
 
     /// 已有 IP 足以命中时，无需等待该条或后续规则的域名条件。
@@ -626,10 +623,81 @@ action="direct"
         ));
         let browser = AppIdentity::new("Edge.exe");
         assert!(!engine.direct_dns("a.example", Some(&browser)));
-        assert!(engine.direct_dns("a.example", None));
-        assert!(!engine.direct_dns("other.test", None));
+        assert!(!engine.direct_dns("a.example", None));
+        assert!(engine.direct_dns("other.test", None));
         assert!(engine.direct_dns("other.test", Some(&browser)));
         assert!(engine.direct_dns("a.example", Some(&AppIdentity::new("other.exe"))));
+    }
+
+    #[test]
+    fn direct_dns_global_exception_before_app_proxy() {
+        let engine = compile(&base(
+            r#"
+[[rules]]
+name="local"
+domains=["*.cn"]
+action="direct"
+[[rules]]
+name="browser"
+apps=["edge.exe"]
+action="proxy"
+server="node"
+"#,
+        ));
+        let edge = AppIdentity::new("edge.exe");
+        let other = AppIdentity::new("other.exe");
+        for app in [None, Some(&edge), Some(&other)] {
+            assert!(engine.direct_dns("baidu.cn", app));
+        }
+        assert!(!engine.direct_dns("google.com", None));
+        assert!(!engine.direct_dns("google.com", Some(&edge)));
+        assert!(engine.direct_dns("google.com", Some(&other)));
+    }
+
+    #[test]
+    fn direct_dns_defers_ip_only_rules() {
+        let engine = compile(&base(
+            r#"
+[[rules]]
+name="vpn"
+ips=["10.0.0.0/8"]
+action="proxy"
+server="node"
+"#,
+        ));
+        assert!(engine.direct_dns("a.example", None));
+        assert!(engine.direct_dns("a.example", Some(&AppIdentity::new("edge.exe"))));
+    }
+
+    #[test]
+    fn direct_dns_app_exception_needs_identity() {
+        let mut config = ClientConfig::parse_str(&base(
+            r#"
+[[rules]]
+name="browser"
+apps=["edge.exe"]
+action="direct"
+"#,
+        ))
+        .unwrap();
+        config.default_action = Action::Proxy;
+        config.default_server = Some("node".into());
+        let engine = Engine::compile(&config).unwrap();
+        assert!(!engine.direct_dns("a.example", None));
+        assert!(engine.direct_dns("a.example", Some(&AppIdentity::new("edge.exe"))));
+    }
+
+    #[test]
+    fn direct_dns_preserves_port_specific_block() {
+        let engine = compile(&base(
+            r#"
+[[rules]]
+name="deny"
+ports=["443"]
+action="block"
+"#,
+        ));
+        assert!(!engine.direct_dns("a.example", None));
     }
 
     #[test]

@@ -415,6 +415,13 @@ struct Router {
 }
 impl Router {
     fn dns(&mut self, p: Packet, buf: &mut [u8], n: usize) -> Route {
+        if p.src.ip() == p.dst.ip()
+            || p.dst.ip().is_multicast()
+            || p.dst.ip().is_unspecified()
+            || matches!(p.dst.ip(), IpAddr::V4(v) if v.is_broadcast())
+        {
+            return Route::Pass;
+        }
         let resolver = &self.ctx.resolver;
         if resolver.bypass(p.src) {
             return Route::Pass;
