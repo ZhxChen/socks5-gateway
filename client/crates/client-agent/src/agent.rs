@@ -26,6 +26,8 @@ pub(crate) struct AgentContext {
     pub(crate) settings: AgentSettings,
     pub(crate) credentials: CredentialHandle,
     pub(crate) tracker: Arc<Tracker>,
+    #[cfg(windows)]
+    pub(crate) resolver: crate::windivert::Resolver,
     pub(crate) fake_dns: Arc<FakeDns>,
     pub(crate) started_at: Instant,
     pub(crate) cancel: CancellationToken,
@@ -77,6 +79,8 @@ impl Agent {
             settings,
             credentials,
             tracker,
+            #[cfg(windows)]
+            resolver: Default::default(),
             fake_dns: Arc::new(FakeDns::new()),
             started_at: Instant::now(),
             cancel: cancel.clone(),

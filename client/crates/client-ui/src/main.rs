@@ -6,6 +6,9 @@ fn main() {
 
 #[cfg(windows)]
 mod desktop;
+#[cfg(all(test, not(windows)))]
+#[path = "desktop/input.rs"]
+mod input;
 #[cfg(windows)]
 fn main() {
     desktop::run();

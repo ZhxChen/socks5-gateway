@@ -5,7 +5,7 @@
 //! 使域名规则生效、proxy 动作以域名 ATYP 交上游远程解析。
 //!
 //! 池满时覆盖最旧映射；不做 TTL 失效（应用可能长期持有 addrinfo）。
-//! 假 IP 段内未映射的 connect（agent 重启、覆盖后）按未知 IP 目标走现有规则。
+//! Hook 与透明代理共享映射，透明代理丢弃无映射的假 IP 连接。
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -43,6 +43,7 @@ struct Mapping {
 struct Inner {
     next_offset: u32,
     mappings: HashMap<IpAddr, Mapping>,
+    domains: HashMap<String, IpAddr>,
 }
 
 /// 假 IP 池。线程安全；单个实例随 agent 生命周期存活。
@@ -57,6 +58,7 @@ impl FakeDns {
             inner: Mutex::new(Inner {
                 next_offset: 1,
                 mappings: HashMap::new(),
+                domains: HashMap::new(),
             }),
         }
     }
@@ -75,6 +77,10 @@ impl FakeDns {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&ip) = inner.domains.get(&domain) {
+            inner.mappings.get_mut(&ip)?.last_used = Instant::now();
+            return Some(ip);
+        }
         let offset = inner.next_offset;
         inner.next_offset = if offset + 1 >= FAKE_POOL_SIZE {
             1
@@ -82,10 +88,14 @@ impl FakeDns {
             offset + 1
         };
         let ip = IpAddr::V4(Ipv4Addr::from(FAKE_POOL_BASE + offset));
+        if let Some(old) = inner.mappings.remove(&ip) {
+            inner.domains.remove(&old.domain);
+        }
+        inner.domains.insert(domain.clone(), ip);
         inner.mappings.insert(
             ip,
             Mapping {
-                domain: domain.to_string(),
+                domain,
                 allocated_at: Instant::now(),
                 last_used: Instant::now(),
             },
@@ -211,6 +221,16 @@ mod tests {
             .is_none());
     }
 
+    #[test]
+    fn reuses_normalized_names_and_evicts_reverse_entry() {
+        let pool = FakeDns::new();
+        let ip = pool.allocate("One.Example.").unwrap();
+        assert_eq!(pool.allocate("one.example"), Some(ip));
+        pool.inner.lock().unwrap().next_offset = 1;
+        assert_eq!(pool.allocate("two.example"), Some(ip));
+        assert_ne!(pool.allocate("one.example"), Some(ip));
+        assert_eq!(pool.resolve(ip).as_deref(), Some("two.example"));
+    }
     #[test]
     fn wraps_around_pool_end() {
         let pool = FakeDns::new();

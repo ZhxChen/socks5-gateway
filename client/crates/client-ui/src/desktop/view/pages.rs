@@ -533,6 +533,15 @@ impl Desktop {
                 .bg(rgb(c.soft)),
             )
             .child(self.button(
+                "transparent-dns",
+                check(
+                    a.transparent_dns_enabled,
+                    "透明代理接管 DNS（Fake-IP，由服务端远程解析域名）",
+                ),
+                Command::Edit(Edit::TransparentDns),
+                cx,
+            ))
+            .child(self.button(
                 "quic",
                 check(
                     a.block_quic_on_proxy,

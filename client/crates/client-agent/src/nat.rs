@@ -12,7 +12,7 @@ pub(crate) struct Packet {
     pub protocol: u8,
     pub syn: bool,
     pub sequence: u32,
-    offset: usize,
+    pub(crate) offset: usize,
 }
 
 fn word(b: &[u8], i: usize) -> Option<u16> {
@@ -97,6 +97,7 @@ pub(crate) struct Flow {
     pub target: SocketAddr,
     pub app: Option<AppIdentity>,
     pub inspect: bool,
+    pub domain: Option<String>,
 }
 
 struct Entry {
@@ -221,6 +222,19 @@ mod tests {
         }
     }
     #[test]
+    fn dns_reply_swaps_endpoints_and_updates_lengths() {
+        for v6 in [false, true] {
+            let mut b = sample(v6, true);
+            let p = Packet::parse(&b).unwrap();
+            b.resize(512, 0);
+            let n = crate::dns::reflect(p, &mut b, &[42; 57]).unwrap();
+            let reply = Packet::parse(&b[..n]).unwrap();
+            assert_eq!((reply.src, reply.dst), (p.dst, p.src));
+            assert_eq!(&b[reply.offset + 8..n], &[42; 57]);
+            assert!(crate::dns::reflect(p, &mut b[..n - 1], &[42; 57]).is_none());
+        }
+    }
+    #[test]
     fn rejects_fragments_and_short_headers() {
         let mut b = sample(false, false);
         b[6] = 32;
@@ -244,6 +258,7 @@ mod tests {
         let flow = Flow {
             target: p.dst,
             app: None,
+            domain: Some("test.example".into()),
             inspect: false,
         };
         assert!(table.insert(p, flow.clone(), now));
@@ -264,6 +279,7 @@ mod tests {
         let flow = Flow {
             target: p.dst,
             app: None,
+            domain: Some("test.example".into()),
             inspect: true,
         };
         assert!(table.insert(p, flow.clone(), now));
@@ -281,6 +297,7 @@ mod tests {
         assert!(table.claim(conflict.key()).is_none());
         let entry = table.claim(p.key()).unwrap();
         assert!(entry.app.is_none() && entry.inspect);
+        assert_eq!(entry.domain.as_deref(), Some("test.example"));
         assert!(table.claim(p.key()).is_none());
         table.expire(now + Duration::from_secs(100));
         assert_eq!(table.reverse(p.key()), Some(443));

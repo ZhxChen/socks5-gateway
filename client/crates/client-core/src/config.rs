@@ -117,6 +117,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub transparent_proxy_enabled: bool,
     #[serde(default = "default_true")]
+    pub transparent_dns_enabled: bool,
+    #[serde(default = "default_true")]
     pub block_quic_on_proxy: bool,
     /// 是否启动 Hook 命名管道入口；默认关闭，只有 Hook 原型/受控测试启用。
     pub hook_ipc_enabled: bool,
@@ -142,6 +144,7 @@ impl Default for AgentConfig {
             max_connections: 512,
             recent_connections: 200,
             transparent_proxy_enabled: false,
+            transparent_dns_enabled: true,
             block_quic_on_proxy: true,
             hook_ipc_enabled: false,
             hook_ipc_pipe: r"\\.\pipe\socks5-gateway-client".into(),
@@ -471,6 +474,10 @@ local_http_connect_enabled = false
         assert_eq!(config.default_action, Action::Direct);
         assert_eq!(config.agent.local_socks5_listen, "127.0.0.1:0");
         assert!(!config.agent.local_http_connect_enabled);
+        assert!(config.agent.transparent_dns_enabled);
+        let disabled =
+            ClientConfig::parse_str(&minimal_config("transparent_dns_enabled = false")).unwrap();
+        assert!(!disabled.agent.transparent_dns_enabled);
     }
 
     #[test]

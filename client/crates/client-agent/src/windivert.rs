@@ -1,7 +1,9 @@
 //! WinDivert 2.2 x64. 所有驱动资源由一次运行持有，退出时先唤醒阻塞的接收线程。
+mod resolver;
 use crate::{
     agent::AgentContext,
-    connect,
+    connect, dns,
+    fake_dns::FakeDns,
     nat::{Flow, Key, NatTable, Packet},
     relay::{relay, RelayOutcome},
     sniff::sniff_host,
@@ -9,6 +11,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use client_core::{Action, AppIdentity, MatchContext, Target};
+pub(crate) use resolver::Resolver;
 use std::{
     collections::HashMap,
     ffi::{c_void, CStr, CString},
@@ -399,6 +402,7 @@ fn excluded(ip: IpAddr) -> bool {
 enum Route {
     Pass,
     Reflect,
+    Reply(usize),
     Drop,
 }
 struct Router {
@@ -407,13 +411,49 @@ struct Router {
     table: Table,
     owners: Arc<Owners>,
     processes: Processes,
+    upstreams: std::collections::HashSet<String>,
 }
 impl Router {
-    fn route(&mut self, b: &mut [u8]) -> Route {
+    fn dns(&mut self, p: Packet, buf: &mut [u8], n: usize) -> Route {
+        let resolver = &self.ctx.resolver;
+        if resolver.bypass(p.src) {
+            return Route::Pass;
+        }
+        resolver.observe(p.dst.ip());
+        let Some(query) = dns::Query::parse(&buf[p.offset + 8..n]) else {
+            return Route::Pass;
+        };
+        if !query.eligible() {
+            return Route::Pass;
+        }
+        let pid = owner(&self.owners, p);
+        if pid == Some(std::process::id()) {
+            return Route::Pass;
+        }
+        let app = pid.and_then(|id| self.processes.resolve(id)).filter(|app| {
+            app.path
+                .file_name()
+                .is_some_and(|name| !name.eq_ignore_ascii_case("svchost.exe"))
+        });
+        let engine = &self.ctx.engine;
+        if self.upstreams.contains(&query.host) || engine.direct_dns(&query.host, app.as_ref()) {
+            return Route::Pass;
+        }
+        let Some(answer) = query.answer(&self.ctx.fake_dns) else {
+            return Route::Drop;
+        };
+        dns::reflect(p, buf, &answer).map_or(Route::Drop, Route::Reply)
+    }
+    fn route(&mut self, buf: &mut [u8], n: usize) -> Route {
+        let b = &mut buf[..n];
         let Some(p) = Packet::parse(b) else {
             return Route::Pass;
         };
-        if excluded(p.src.ip()) || excluded(p.dst.ip()) || p.src.ip() == p.dst.ip() {
+        if p.protocol == 17 && p.dst.port() == 53 && self.ctx.settings.transparent_dns_enabled {
+            return self.dns(p, buf, n);
+        }
+        let fake = FakeDns::is_fake(p.dst.ip());
+        if !fake && (excluded(p.src.ip()) || excluded(p.dst.ip()) || p.src.ip() == p.dst.ip()) {
             return Route::Pass;
         }
         let listener = self.ports.for_packet(p);
@@ -439,7 +479,7 @@ impl Router {
                 return Route::Reflect;
             }
             if !p.syn {
-                return Route::Pass;
+                return if fake { Route::Drop } else { Route::Pass };
             }
         } else if p.dst.port() != 443 || !self.ctx.settings.block_quic_on_proxy {
             return Route::Pass;
@@ -453,18 +493,29 @@ impl Router {
             return Route::Drop;
         }
         let app = pid.and_then(|id| self.processes.resolve(id));
+        let domain = if fake {
+            let Some(host) = self.ctx.fake_dns.resolve(p.dst.ip()) else {
+                return Route::Drop;
+            };
+            Some(host)
+        } else {
+            None
+        };
         let context = MatchContext {
             app: app.as_ref(),
-            ip: Some(p.dst.ip()),
-            host: None,
+            ip: (!fake).then_some(p.dst.ip()),
+            host: domain.as_deref(),
             port: p.dst.port(),
         };
-        let inspect =
-            self.ctx
-                .engine
-                .may_match_domain_before(context.app, p.dst.ip(), context.port);
         let decision = self.ctx.engine.decide(&context);
-        if !inspect && decision.action == Action::Direct {
+        let inspect = !fake
+            && (self
+                .ctx
+                .engine
+                .may_match_domain_before(context.app, p.dst.ip(), context.port)
+                || (decision.action == Action::Proxy
+                    && matches!(context.port, 80 | 443 | 8080 | 8443)));
+        if !fake && !inspect && decision.action == Action::Direct {
             return Route::Pass;
         }
         if p.protocol == 17 {
@@ -474,7 +525,9 @@ impl Router {
             self.ctx
                 .tracker
                 .begin(
-                    p.dst.to_string(),
+                    domain
+                        .as_ref()
+                        .map_or_else(|| p.dst.to_string(), |h| format!("{h}:{}", p.dst.port())),
                     app.map(|a| a.path.display().to_string()),
                     Action::Block,
                     None,
@@ -488,6 +541,7 @@ impl Router {
         };
         let flow = Flow {
             target: p.dst,
+            domain,
             app,
             inspect,
         };
@@ -506,12 +560,14 @@ impl Router {
             if addr.flags & OUTBOUND == 0 {
                 continue;
             }
-            let packet = &mut buf[..n];
-            let route = self.route(packet);
-            if matches!(route, Route::Drop) {
-                continue;
-            }
-            if !s.inject(packet, &mut addr, matches!(route, Route::Reflect)) {
+            let route = self.route(&mut buf, n);
+            let (len, reflect) = match route {
+                Route::Drop => continue,
+                Route::Pass => (n, false),
+                Route::Reflect => (n, true),
+                Route::Reply(len) => (len, true),
+            };
+            if !s.inject(&mut buf[..len], &mut addr, reflect) {
                 tracing::debug!("透明代理数据包发送失败");
             }
         }
@@ -550,23 +606,28 @@ async fn hostname(stream: &TcpStream) -> Option<String> {
 
 async fn forward(mut stream: TcpStream, flow: Flow, ctx: Arc<AgentContext>) {
     let dst = flow.target;
-    let host = if flow.inspect {
+    let fake = flow.domain.is_some();
+    let host = if fake {
+        flow.domain
+    } else if flow.inspect {
         hostname(&stream).await
     } else {
         None
     };
     let decision = ctx.engine.decide(&MatchContext {
         app: flow.app.as_ref(),
-        ip: Some(dst.ip()),
+        ip: (!fake).then_some(dst.ip()),
         host: host.as_deref(),
         port: dst.port(),
     });
     let Ok(original) = Target::ip(dst.ip(), dst.port()) else {
         return;
     };
-    let target = host
-        .and_then(|h| Target::domain(h, dst.port()).ok())
-        .unwrap_or_else(|| original.clone());
+    let target = match host.as_deref().map(|h| Target::domain(h, dst.port())) {
+        Some(Ok(t)) => t,
+        _ if fake => return,
+        _ => original.clone(),
+    };
     let guard = ctx.tracker.begin(
         target.authority(),
         flow.app.map(|a| a.path.display().to_string()),
@@ -574,13 +635,35 @@ async fn forward(mut stream: TcpStream, flow: Flow, ctx: Arc<AgentContext>) {
         decision.server.clone(),
         decision.rule_name.clone(),
     );
-    // 直连必须保持应用实际选定的 IP，不能按不可信 Host 重新选择本机目标。
-    let destination = if decision.action == Action::Proxy {
-        &target
+    // 只有映射还原的域名允许重新解析，嗅探到的 Host 不能改变直连目的地址。
+    let result = if fake && decision.action == Action::Direct {
+        let host = host.as_deref().unwrap();
+        timeout(ctx.settings.connect_timeout, async {
+            let ips = ctx.resolver.resolve(host).await;
+            let addrs: Vec<_> = ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, dst.port()))
+                .collect();
+            if addrs.is_empty() {
+                bail!("直连 DNS 解析失败");
+            }
+            let stream = TcpStream::connect(addrs.as_slice()).await?;
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("直连超时")))
     } else {
-        &original
+        let destination = if decision.action == Action::Proxy {
+            &target
+        } else {
+            &original
+        };
+        connect::open(&ctx, &decision, destination)
+            .await
+            .map_err(Into::into)
     };
-    let mut upstream = match connect::open(&ctx, &decision, destination).await {
+    let mut upstream = match result {
         Ok(s) => s,
         Err(e) => {
             guard.fail(e.to_string());
@@ -630,6 +713,7 @@ async fn accept(
 }
 
 pub(crate) struct Divert {
+    flush_dns: bool,
     channels: Vec<Arc<Channel>>,
     threads: Vec<thread::JoinHandle<()>>,
     listeners: Vec<TcpListener>,
@@ -657,6 +741,12 @@ impl Divert {
         if ctx.settings.block_quic_on_proxy {
             filter.push_str(" or (udp and udp.DstPort == 443)");
         }
+        let flush_dns =
+            ctx.settings.transparent_proxy_enabled && ctx.settings.transparent_dns_enabled;
+        if flush_dns {
+            ctx.resolver.seed();
+            filter.push_str(" or (udp and udp.DstPort == 53)");
+        }
         filter.push_str("))");
         let filter = CString::new(filter)?;
         let socket = api.channel(
@@ -678,8 +768,10 @@ impl Divert {
             table: table.clone(),
             owners: owners.clone(),
             processes: Processes::default(),
+            upstreams: dns::upstreams(&ctx.engine),
         };
         let mut divert = Self {
+            flush_dns,
             channels: vec![socket.clone(), network.clone()],
             threads: vec![],
             listeners: std::iter::once(v4).chain(v6).collect(),
@@ -727,6 +819,26 @@ impl Drop for Divert {
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
+        }
+        self.channels.clear();
+        if self.flush_dns {
+            // 先关闭 NETWORK，避免系统刷新后再次得到假 IP。
+            unsafe {
+                let dll = windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(
+                    windows_sys::w!("dnsapi.dll"),
+                    null_mut(),
+                    windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if !dll.is_null() {
+                    let _module = Module(dll as usize);
+                    if let Some(proc) =
+                        GetProcAddress(dll, c"DnsFlushResolverCache".as_ptr().cast())
+                    {
+                        let flush: unsafe extern "system" fn() -> i32 = std::mem::transmute(proc);
+                        flush();
+                    }
+                }
+            }
         }
     }
 }

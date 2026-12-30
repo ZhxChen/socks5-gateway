@@ -222,6 +222,7 @@ pub(super) enum Edit {
     AddApp,
     Browse,
     Transparent,
+    TransparentDns,
     BlockQuic,
     Enable,
     Encrypt,
@@ -389,6 +390,9 @@ impl Desktop {
             }
             Edit::Transparent => {
                 config.agent.transparent_proxy_enabled = !config.agent.transparent_proxy_enabled
+            }
+            Edit::TransparentDns => {
+                config.agent.transparent_dns_enabled = !config.agent.transparent_dns_enabled
             }
             Edit::BlockQuic => config.agent.block_quic_on_proxy = !config.agent.block_quic_on_proxy,
             Edit::Enable => config.agent.hook_ipc_enabled = !config.agent.hook_ipc_enabled,

@@ -11,6 +11,8 @@ mod connect;
 pub mod control;
 mod credentials;
 mod direct;
+#[cfg(any(windows, test))]
+mod dns;
 pub mod fake_dns;
 #[cfg(windows)]
 mod hook_ipc;
