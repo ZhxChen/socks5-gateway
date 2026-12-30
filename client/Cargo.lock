@@ -855,10 +855,12 @@ dependencies = [
  "client-platform",
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
  "secrecy",
  "time",
  "tokio",
  "tokio-util",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

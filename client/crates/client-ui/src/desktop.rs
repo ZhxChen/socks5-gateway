@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 mod account;
 mod files;
 mod input;
+mod notification;
 mod settings;
 use settings::{Draft, Edit, Setting};
 mod view;
@@ -129,6 +130,9 @@ struct Desktop {
     tracker: Option<std::sync::Arc<client_agent::Tracker>>,
     filter: Option<client_core::Action>,
     picking: bool,
+    tray: Option<crate::tray::native::Tray>,
+    quitting: bool,
+    stopped: CancellationToken,
 }
 
 impl Drop for Desktop {
@@ -180,6 +184,9 @@ impl Desktop {
             tracker: None,
             filter: None,
             picking: false,
+            tray: None,
+            quitting: false,
+            stopped: CancellationToken::new(),
         };
         if let Some(store) = &app.store {
             match store.active() {
@@ -192,6 +199,7 @@ impl Desktop {
         } else {
             app.message = "无法打开本地配置目录。".into()
         }
+        app.install_tray(window, cx);
         app.watch_account(cx);
         app
     }
@@ -469,11 +477,14 @@ impl Desktop {
         self.tracker = Some(agent.tracker());
         self.account.credentials = Some(agent.credentials());
         let task = runtime.spawn(agent.run(token.clone()));
+        self.stopped = CancellationToken::new();
+        let stopped = self.stopped.clone();
         self.running = Some(token);
         self.home();
         self.refresh_account(cx);
         cx.spawn(async move |this, cx| {
             let success = matches!(task.await, Ok(Ok(())));
+            stopped.cancel();
             let _ = this.update(cx, |app, cx| {
                 if let Some(token) = app.running.take() {
                     token.cancel();
@@ -493,7 +504,8 @@ impl Desktop {
     }
 
     fn handle(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if self.account.changing
+        if self.quitting
+            || self.account.changing
             || self.picking
             || self
                 .running
